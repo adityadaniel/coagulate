@@ -1,5 +1,7 @@
 # Coagulate
 
+[![CI](https://github.com/adityadaniel/coagulate/actions/workflows/ci.yml/badge.svg)](https://github.com/adityadaniel/coagulate/actions/workflows/ci.yml)
+
 Coagulate is a screen capture app for macOS, written in the [Blood](https://github.com/QAInsights/blood)
 programming language. It runs in the menu bar. It takes screenshots, records the screen, and has an
 editor for marks and text.
@@ -33,6 +35,7 @@ editor for marks and text.
 ## Build and run
 
 ```sh
+blood pkg fetch          # one time, to download the packages
 sh packaging/bundle.sh
 open build/Coagulate.app
 ```

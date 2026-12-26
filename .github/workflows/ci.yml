@@ -1,0 +1,67 @@
+name: CI
+
+on:
+  push:
+    branches: [main, "ci/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.23"
+  # The commit of the installer, and the checksum of the macOS arm64 archive of BLOOD_VERSION.
+  BLOOD_COMMIT: f3fc22cb0beab5bef698feaf274a7d472deb61af
+  BLOOD_SHA256: f211878a859e2c230a952092a10b07979783afc18d68ab321f4ea927c3e34355
+
+jobs:
+  check:
+    name: Check, test and build
+    runs-on: macos-26
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Blood
+        run: |
+          dir=$(mktemp -d)
+          name="blood-$BLOOD_VERSION-macos-arm64.tar.gz"
+          curl -fsSL --retry 3 -o "$dir/$name" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/$name"
+          curl -fsSL --retry 3 -o "$dir/install.sh" "https://raw.githubusercontent.com/anomalyco/blood/$BLOOD_COMMIT/tools/install/install.sh"
+          echo "$BLOOD_SHA256  $name" > "$dir/SHA256SUMS.txt"
+          sh "$dir/install.sh" --version "$BLOOD_VERSION" --archive "$dir/$name" --checksums "$dir/SHA256SUMS.txt"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Download the locked packages
+        run: blood pkg fetch
+
+      - name: Check
+        run: blood check --all-errors
+
+      - name: Lint
+        run: blood lint
+
+      # Tests that need the screen permission do nothing here, because a runner does not have it.
+      - name: Test
+        run: blood test
+
+      - name: Build the app
+        run: |
+          SIGN_ID=- sh packaging/bundle.sh
+          codesign --verify --strict build/Coagulate.app
+          plutil -lint build/Coagulate.app/Contents/Info.plist
+          ditto -c -k --keepParent build/Coagulate.app build/Coagulate.zip
+
+      # For tests only: this build is not notarized.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: Coagulate-unsigned
+          path: build/Coagulate.zip
+          retention-days: 7
