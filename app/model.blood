@@ -1,0 +1,191 @@
+namespace app
+
+/// The product name shown in windows, menus and file names.
+pub fn product_name() -> str { "Coagulate" }
+
+/// `Anchor` is a hidden window. It stays open so that the runner can wait for native events
+/// without a visible window; without it, the runner polls all the time.
+@derive(Copy, Eq) pub enum Win { Anchor, Launcher, History, Settings, Editor { id: u64 } }
+
+@derive(Copy, Eq) pub enum Flag {
+    Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, Shadow, Dock, Login
+    Mic, SystemAudio, Webcam, RecCursor, Halo, Clicks, Keys, CamRound, PinFade, GifLoop, UploadOn, CopyLink
+}
+@derive(Copy, Eq) pub enum Number { Quality, Timer, Keep, RecFps, GifFps, GifWidth }
+@derive(Copy, Eq) pub enum Text { Naming, Endpoint, Bucket, Zone, Prefix, KeyId, PublicUrl, Secret }
+@derive(Copy, Eq) pub enum Act { Open, Copy, Pin, Upload, Gif, Trim, Reveal, ReadText, Forget, Delete }
+
+pub enum Msg {
+    Wake
+    Close { win: Win }
+    Run { command: str }
+    Tab { ix: u64 }
+    Toggle { flag: Flag }
+    SetNumber { which: Number, value: f32 }
+    SetText { which: Text, value: str }
+    SetFormat { ix: u64 }
+    SetService { ix: u64 }
+    SetCorner { ix: u64 }
+    PickFolder
+    RecordKey { command: str }
+    ClearKey { command: str }
+    SaveSecret
+    Query { text: str }
+    Filter { ix: u64 }
+    Pick { id: str }
+    Do { act: Act, id: str }
+    Dismiss
+    /// The part of the picked video to keep, in seconds.
+    Range { end: bool, value: f32 }
+    Editor { id: u64, msg: editor.Msg }
+}
+
+/// What the windows show. The history itself stays in the main loop; `rows` is a copy of the matches.
+pub struct State {
+    pub launcher: bool = false
+    pub history: bool = false
+    pub settings_open: bool = false
+    pub settings: shell.Settings = shell.Settings.defaults()
+    pub tab: u64 = 0
+    pub query: str = ""
+    pub filter: u64 = 0
+    pub rows: Vec<shell.Entry> = []
+    pub total: u64 = 0
+    pub picked: str = ""
+    pub recording: bool = false
+    pub screen_ok: bool = false
+    pub notice: str = ""
+    pub key_problems: Vec<shell.BindingProblem> = []
+    pub secret: str = ""
+    pub has_secret: bool = false
+    pub thumbs: Vec<Thumb> = []
+    pub trim_start: f32 = 0.0
+    /// 0 is the end of the video.
+    pub trim_end: f32 = 0.0
+    pub progress: str = ""
+    pub editors: Vec<EditorWindow> = []
+    pub event_fd: i32 = -1
+    /// Set when the settings changed and the main loop must save them.
+    pub dirty: bool = false
+    /// Work that needs the system. The main loop does it after the turn.
+    pub todo: Vec<Msg> = []
+}
+
+/// One open editor. `entry` is the id of its capture in the history.
+pub struct EditorWindow {
+    pub id: u64, pub entry: str, pub state: editor.State
+    /// The user saw the message about unsaved work, so the next close is final.
+    pub warned: bool = false
+}
+
+/// A thumbnail that is on the GPU.
+pub struct Thumb { pub id: str, pub image: ui.ImageId, pub w: f32, pub h: f32 }
+
+pub fn services() -> [str; 3] { ["local", "http", "s3"] }
+
+pub fn flag_of(s: shell.Settings, f: Flag) -> bool {
+    match f {
+        .Sounds => s.sounds, .CopyAfter => s.copy_after_capture, .SaveAfter => s.save_after_capture
+        .QuickPanel => s.show_quick_panel, .Cursor => s.include_cursor, .Shadow => s.window_shadow
+        .Dock => s.show_dock_icon, .Login => s.launch_at_login
+        .Mic => s.record.microphone, .SystemAudio => s.record.system_audio, .Webcam => s.record.webcam
+        .RecCursor => s.record.cursor, .Halo => s.record.halo, .Clicks => s.record.clicks
+        .Keys => s.record.keys, .CamRound => s.record.webcam_round, .PinFade => s.pin_fade
+        .GifLoop => s.gif.loop_forever, .UploadOn => s.upload.enabled, .CopyLink => s.upload.copy_link
+    }
+}
+
+pub fn flip(mut s: shell.Settings, f: Flag) {
+    let on = !flag_of(s, f)
+    match f {
+        .Sounds => s.sounds = on, .CopyAfter => s.copy_after_capture = on, .SaveAfter => s.save_after_capture = on
+        .QuickPanel => s.show_quick_panel = on, .Cursor => s.include_cursor = on, .Shadow => s.window_shadow = on
+        .Dock => s.show_dock_icon = on, .Login => s.launch_at_login = on
+        .Mic => s.record.microphone = on, .SystemAudio => s.record.system_audio = on, .Webcam => s.record.webcam = on
+        .RecCursor => s.record.cursor = on, .Halo => s.record.halo = on, .Clicks => s.record.clicks = on
+        .Keys => s.record.keys = on, .CamRound => s.record.webcam_round = on, .PinFade => s.pin_fade = on
+        .GifLoop => s.gif.loop_forever = on, .UploadOn => s.upload.enabled = on, .CopyLink => s.upload.copy_link = on
+    }
+}
+
+pub fn number_of(s: shell.Settings, n: Number) -> u64 {
+    match n {
+        .Quality => s.jpeg_quality, .Timer => s.timer_seconds, .Keep => s.history_limit
+        .RecFps => s.record.fps, .GifFps => s.gif.fps, .GifWidth => s.gif.max_width
+    }
+}
+
+pub fn set_number(mut s: shell.Settings, n: Number, value: f32) {
+    let v = std.num.max(value + 0.5, 0.0).to_u64()
+    match n {
+        .Quality => s.jpeg_quality = v, .Timer => s.timer_seconds = v, .Keep => s.history_limit = v
+        .RecFps => s.record.fps = v, .GifFps => s.gif.fps = v, .GifWidth => s.gif.max_width = v
+    }
+    s.normalize()
+}
+
+pub fn set_text(mut s: State, which: Text, move value: str) {
+    match which {
+        .Naming => s.settings.naming = move value, .Endpoint => s.settings.upload.endpoint = move value
+        .Bucket => s.settings.upload.bucket = move value, .Zone => s.settings.upload.s3_region = move value
+        .Prefix => s.settings.upload.path_prefix = move value, .KeyId => s.settings.upload.access_key_id = move value
+        .PublicUrl => s.settings.upload.public_url = move value, .Secret => s.secret = move value
+    }
+}
+
+pub fn filter_of(ix: u64) -> shell.KindFilter {
+    match ix { 1 => .Only { kind: .Image }, 2 => .Only { kind: .Video }, 3 => .Only { kind: .Gif }, _ => .All }
+}
+
+/// Gives the effects of an editor to its window, in the same order.
+fn forward(id: u64, move child: ui.Cmds<editor.Msg>, mut cmds: ui.Cmds<Msg>) {
+    // `pop` gives the newest effect first.
+    let effects: Vec<ui.Effect<editor.Msg>> = []
+    while child.pop() is .Some(effect) { effects.push(effect.clone()) }
+    effects.reverse()
+    for effect in effects {
+        match effect.clone() {
+            .Send { msg } => cmds.send(Msg.Editor { id, msg })
+            .After { delay_ns, msg } => cmds.after(std.time.Duration { ns: delay_ns.to_i64() }, Msg.Editor { id, msg })
+            .Focus { key } => cmds.focus(key)
+            .Animate { key, prop, to, token } => cmds.animate(key, prop, to, token)
+            .Quit => {}
+            .Fullscreen => cmds.fullscreen()
+            .Authority { change } => cmds.push(.Authority { change })
+        }
+    }
+}
+
+/// Changes the state. Work that needs the system goes to `todo`.
+pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    match move msg {
+        .Wake => {}
+        .Close { win } => match win {
+            .Launcher => s.launcher = false, .History => s.history = false
+            .Settings => s.settings_open = false, .Anchor => {}
+            .Editor { .. } => s.todo.push(Msg.Close { win })
+        }
+        .Tab { ix } => s.tab = ix
+        .Dismiss => s.notice = ""
+        .Pick { id } => {
+            if s.picked != id { s.trim_start = 0.0; s.trim_end = 0.0 }
+            s.picked = move id
+        }
+        .Range { end, value } => if end { s.trim_end = value } else { s.trim_start = value }
+        .Editor { id, msg: inner } => {
+            let .Some(ix) = s.editors.find_index { e => e.id == id } else { return }
+            let child = ui.Cmds.new<editor.Msg>()
+            editor.update(mut s.editors[ix].state, move inner, mut child)
+            forward(id, move child, mut cmds)
+        }
+        .Query { text } => { s.query = move text; s.todo.push(Msg.Filter { ix: s.filter }) }
+        .Filter { ix } => { s.filter = ix; s.todo.push(Msg.Filter { ix }) }
+        .Toggle { flag } => { flip(mut s.settings, flag); s.dirty = true; s.todo.push(Msg.Toggle { flag }) }
+        .SetNumber { which, value } => { set_number(mut s.settings, which, value); s.dirty = true }
+        .SetText { which, value } => { set_text(mut s, which, move value); if which != .Secret { s.dirty = true } }
+        .SetFormat { ix } => { s.settings.format = if ix == 1 { .Jpg } else { .Png }; s.dirty = true }
+        .SetService { ix } => { s.settings.upload.service = services()[std.num.min(ix, 2)].clone(); s.dirty = true; s.todo.push(Msg.SetService { ix }) }
+        .SetCorner { ix } => { s.settings.record.webcam_corner = std.num.min(ix, 3); s.dirty = true }
+        other => s.todo.push(move other)
+    }
+}

@@ -1,0 +1,237 @@
+namespace shell
+
+/// Modifier bits. The native side uses the same values.
+pub const MOD_CMD: u32 = 1u32
+pub const MOD_SHIFT: u32 = 2u32
+pub const MOD_ALT: u32 = 4u32
+pub const MOD_CTRL: u32 = 8u32
+
+/// A key and its modifiers. `code` is a macOS virtual key code (a position on a US keyboard).
+@derive(Copy, Eq, Show) pub struct Shortcut { pub code: u32, pub mods: u32 }
+
+/// Why a shortcut text is not usable.
+@derive(Eq, Show) pub enum ShortcutError {
+    Empty
+    NoKey
+    ManyKeys
+    UnknownKey { name: str }
+    NeedsModifier
+}
+
+/// A short sentence for the user.
+pub fn ShortcutError.message(e: ShortcutError) -> str {
+    match e {
+        .Empty => "The shortcut is empty."
+        .NoKey => "The shortcut has no key."
+        .ManyKeys => "The shortcut has more than one key."
+        .UnknownKey { name } => "The key \"${name}\" is not known."
+        .NeedsModifier => "Add Command, Option or Control."
+    }
+}
+
+/// One key: its name in settings, code, symbol, and the character that a menu uses.
+struct Key { name: str, code: u32, symbol: str, menu: u32 }
+
+fn k(name: str, code: u32, symbol: str, menu: u32) -> Key { Key { name: name.clone(), code, symbol: symbol.clone(), menu } }
+
+fn named_keys() -> Vec<Key> {
+    [
+        k("space", 49, "Space", 32), k("return", 36, "↩", 13), k("tab", 48, "⇥", 9),
+        k("delete", 51, "⌫", 8), k("forwarddelete", 117, "⌦", 63272), k("escape", 53, "⎋", 27),
+        k("left", 123, "←", 63234), k("right", 124, "→", 63235), k("down", 125, "↓", 63233), k("up", 126, "↑", 63232),
+        k("home", 115, "↖", 63273), k("end", 119, "↘", 63275), k("pageup", 116, "⇞", 63276), k("pagedown", 121, "⇟", 63277),
+        k("f1", 122, "F1", 63236), k("f2", 120, "F2", 63237), k("f3", 99, "F3", 63238), k("f4", 118, "F4", 63239),
+        k("f5", 96, "F5", 63240), k("f6", 97, "F6", 63241), k("f7", 98, "F7", 63242), k("f8", 100, "F8", 63243),
+        k("f9", 101, "F9", 63244), k("f10", 109, "F10", 63245), k("f11", 103, "F11", 63246), k("f12", 111, "F12", 63247),
+        k("f13", 105, "F13", 63248), k("f14", 107, "F14", 63249), k("f15", 113, "F15", 63250), k("f16", 106, "F16", 63251),
+        k("f17", 64, "F17", 63252), k("f18", 79, "F18", 63253), k("f19", 80, "F19", 63254), k("f20", 90, "F20", 63255),
+    ]
+}
+
+/// Keys that print one ASCII character, and their codes in the same order.
+const CHAR_KEYS: str = "',-./0123456789;=[\\]`abcdefghijklmnopqrstuvwxyz"
+const CHAR_CODES: [u32; 47] = [39, 43, 27, 47, 44, 29, 18, 19, 20, 21, 23, 22, 26, 28, 25, 41, 24, 33, 42, 30, 50, 0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6]
+
+fn char_name(at: u64) -> str { CHAR_KEYS[at..at + 1].clone() }
+
+fn code_of(name: str) -> Option<u32> {
+    if name.len() == 1 {
+        for i in 0..CHAR_KEYS.len() { if CHAR_KEYS.byte(i) == name.byte(0) { return .Some(CHAR_CODES[i]) } }
+    }
+    let want = match name { "esc" => "escape", "enter" => "return", "backspace" => "delete", "plus" => "=", "minus" => "-", _ => name.clone() }
+    if want != name { return code_of_exact(want) }
+    code_of_exact(name)
+}
+
+fn code_of_exact(name: str) -> Option<u32> {
+    for key in named_keys() { if key.name == name { return .Some(key.code) } }
+    if name.len() == 1 {
+        for i in 0..CHAR_KEYS.len() { if CHAR_KEYS.byte(i) == name.byte(0) { return .Some(CHAR_CODES[i]) } }
+    }
+    .None
+}
+
+/// Name, symbol and menu character of a key code.
+fn key_of(code: u32) -> Option<Key> {
+    for i in 0..CHAR_KEYS.len() {
+        if CHAR_CODES[i] == code {
+            let name = char_name(i)
+            return .Some(k(name, code, std.text.ascii_upper_str(name), CHAR_KEYS.byte(i).to_u32()))
+        }
+    }
+    for key in named_keys() { if key.code == code { return .Some(key.clone()) } }
+    .None
+}
+
+fn mod_of(word: str) -> u32 {
+    match word {
+        "cmd" | "command" | "⌘" => MOD_CMD
+        "shift" | "⇧" => MOD_SHIFT
+        "alt" | "opt" | "option" | "⌥" => MOD_ALT
+        "ctrl" | "control" | "⌃" => MOD_CTRL
+        _ => 0u32
+    }
+}
+
+fn is_function_key(code: u32) -> bool {
+    if key_of(code) is .Some(key) { return key.menu >= 63236 && key.menu <= 63255 }
+    false
+}
+
+/// Reads `cmd+shift+4`. Case and spaces do not matter. It does not ask for a modifier: see `check`.
+pub fn Shortcut.parse(text: str) -> Shortcut fails { ShortcutError } {
+    let clean = std.text.ascii_lower_str(text.trim())
+    if clean.is_empty() { fail .Empty }
+    let mods = 0u32
+    let code: Option<u32> = .None
+    for part in clean.split("+") {
+        let word = part.trim()
+        if word.is_empty() { fail .NoKey }
+        let bit = mod_of(word)
+        if bit != 0 { mods = mods | bit; continue }
+        let .Some(c) = code_of(word) else { fail .UnknownKey { name: word } }
+        if code.is_some() { fail .ManyKeys }
+        code = .Some(c)
+    }
+    let .Some(key) = code else { fail .NoKey }
+    Shortcut { code: key, mods }
+}
+
+/// A global shortcut needs Command, Option or Control. Function keys can be used alone.
+pub fn Shortcut.check(s: Shortcut) fails { ShortcutError } {
+    if key_of(s.code).is_none() { fail .UnknownKey { name: "${s.code}" } }
+    if s.mods & (MOD_CMD | MOD_ALT | MOD_CTRL) == 0 && !is_function_key(s.code) { fail .NeedsModifier }
+}
+
+/// The settings form, for example `ctrl+shift+4`. The order is always ctrl, alt, shift, cmd.
+pub fn Shortcut.text(s: Shortcut) -> str {
+    let out = ""
+    if s.mods & MOD_CTRL != 0 { out.push("ctrl+") }
+    if s.mods & MOD_ALT != 0 { out.push("alt+") }
+    if s.mods & MOD_SHIFT != 0 { out.push("shift+") }
+    if s.mods & MOD_CMD != 0 { out.push("cmd+") }
+    if key_of(s.code) is .Some(key) { out.push(key.name) } else { out.push("key${s.code}") }
+    out
+}
+
+/// The form for windows and menus, for example `⌃⇧4`.
+pub fn Shortcut.symbols(s: Shortcut) -> str {
+    let out = ""
+    if s.mods & MOD_CTRL != 0 { out.push("⌃") }
+    if s.mods & MOD_ALT != 0 { out.push("⌥") }
+    if s.mods & MOD_SHIFT != 0 { out.push("⇧") }
+    if s.mods & MOD_CMD != 0 { out.push("⌘") }
+    if key_of(s.code) is .Some(key) { out.push(key.symbol) } else { out.push("Key ${s.code}") }
+    out
+}
+
+/// The symbols form of a settings text, or an empty text when it is not a shortcut.
+pub fn shortcut_symbols(text: str) -> str {
+    if (try Shortcut.parse(text)) is .Ok(s) { return s.symbols() }
+    ""
+}
+
+/// Reads the payload of `shortcut.recorded`: key code, tab, modifier bits.
+pub fn Shortcut.from_payload(payload: str) -> Shortcut fails { ShortcutError } {
+    let parts = payload.split("\t")
+    if parts.len() != 2 { fail .NoKey }
+    let code = std.num.parse_u64(parts[0]) ?? 9999
+    let mods = std.num.parse_u64(parts[1]) ?? 0
+    let s = Shortcut { code: std.num.min(code, 9999).to_u32(), mods: (mods & 15).to_u32() }
+    s.check()?
+    s
+}
+
+/// A command id and its shortcut text. An empty text means that the command has no shortcut.
+@derive(Eq, Show, std.Json) pub struct Binding { pub command: str, pub shortcut: str }
+
+/// The first bindings. They use Control and Shift, so they do not collide with the macOS
+/// screenshot shortcuts (Command-Shift-3 to 6).
+pub fn default_bindings() -> Vec<Binding> {
+    [
+        Binding { command: "capture.fullscreen", shortcut: "ctrl+shift+1" }
+        Binding { command: "capture.area", shortcut: "ctrl+shift+2" }
+        Binding { command: "capture.window", shortcut: "ctrl+shift+3" }
+        Binding { command: "capture.lasso", shortcut: "ctrl+shift+4" }
+        Binding { command: "capture.timed", shortcut: "ctrl+shift+5" }
+        Binding { command: "capture.scroll", shortcut: "ctrl+shift+6" }
+        Binding { command: "capture.ocr", shortcut: "ctrl+shift+7" }
+        Binding { command: "record.toggle", shortcut: "ctrl+shift+8" }
+        Binding { command: "open.history", shortcut: "ctrl+shift+9" }
+        Binding { command: "open.launcher", shortcut: "ctrl+shift+0" }
+    ]
+}
+
+/// What is wrong with one binding.
+@derive(Eq, Show) pub enum BindingFault {
+    Bad { error: ShortcutError }
+    Duplicate { other: str }
+    /// macOS uses this shortcut now.
+    UsedByMacOs
+    /// A different app has this shortcut.
+    UsedByOtherApp
+    /// Another command in this app has it now.
+    UsedHere
+    System { code: i32 }
+}
+
+@derive(Eq, Show) pub struct BindingProblem { pub command: str, pub shortcut: str, pub fault: BindingFault }
+
+/// A short sentence for the user.
+pub fn BindingProblem.message(p: BindingProblem) -> str {
+    let keys = shortcut_symbols(p.shortcut)
+    match p.fault {
+        .Bad { error } => error.message()
+        .Duplicate { other } => "${keys} is also the shortcut of \"${other}\"."
+        .UsedByMacOs => "macOS uses ${keys}. Choose a different shortcut, or turn it off in Keyboard settings."
+        .UsedByOtherApp => "A different app uses ${keys}."
+        .UsedHere => "A different command uses ${keys}."
+        .System { code } => "macOS did not accept ${keys} (error ${code})."
+    }
+}
+
+/// Finds bad texts and duplicates. Bindings with an empty shortcut are good.
+pub fn check_bindings(list: [Binding]) -> Vec<BindingProblem> {
+    let out: Vec<BindingProblem> = []
+    let seen: Vec<(Shortcut, str)> = []
+    for b in list {
+        if b.shortcut.trim().is_empty() { continue }
+        match try parse_checked(b.shortcut) {
+            .Err(e) => out.push(BindingProblem { command: b.command.clone(), shortcut: b.shortcut.clone(), fault: .Bad { error: e.clone() } })
+            .Ok(s) => {
+                let other: Option<str> = .None
+                for pair in seen { if pair.0 == s { other = .Some(pair.1.clone()) } }
+                if other is .Some(name) {
+                    out.push(BindingProblem { command: b.command.clone(), shortcut: b.shortcut.clone(), fault: .Duplicate { other: name.clone() } })
+                } else { seen.push((s, b.command.clone())) }
+            }
+        }
+    }
+    out
+}
+
+fn parse_checked(text: str) -> Shortcut fails { ShortcutError } {
+    let s = Shortcut.parse(text)?
+    s.check()?
+    s
+}

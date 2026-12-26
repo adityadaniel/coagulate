@@ -1,0 +1,246 @@
+namespace editor
+
+/// What the user asked the host to do. The editor cannot do I/O in `update`, so it queues these.
+/// The host takes them with `take_requests` after each turn.
+@derive(Eq, Show)
+pub enum Request {
+    /// Copy `export_image` to the clipboard.
+    Copy
+    /// Save `export_image` with the user's name rule and folder. `source` is the opened file.
+    Save { source: str }
+    /// Ask for a place, then save. `name` is a file name without an extension.
+    SaveAs { name: str }
+    /// Show the share sheet for the exported picture. `(x, y)` is a point in the window.
+    Share { x: f64, y: f64 }
+    /// Start a system drag of the exported picture now: the mouse button is down.
+    Drag
+    Pin
+    Upload
+    /// Read the text in the picture. `source` is the opened file, without annotations.
+    Ocr { source: str }
+    /// Find sensitive text in `source`, then call `apply_sensitive`.
+    HideSensitive { source: str }
+    Close
+}
+
+@derive(Copy, Eq, Show)
+pub enum Ask { Copy, Save, SaveAs, Share, Pin, Upload, Ocr, HideSensitive, Close }
+
+@derive(Copy, Eq, Show)
+pub enum Order { Front, Forward, Backward, Back }
+
+@derive(Copy, Eq, Show)
+pub enum Tone { Good, Bad }
+
+priv struct Note { id: u64, text: str, tone: Tone }
+
+/// The text that the user types on the picture now.
+priv struct Typing { id: u64, field: ui.TextField }
+
+/// One part of the preview on the GPU: `rows` texture rows from `top`.
+@derive(Copy) priv struct Tile { image: ui.ImageId, top: u64, rows: u64 }
+
+/// The preview picture on the GPU.
+priv struct Texture {
+    window: u64 = 0
+    tiles: Vec<Tile> = []
+    w: u64 = 0
+    h: u64 = 0
+    revision: u64 = 0
+    skip: u64 = 0
+    crop: bool = false
+    reduction: u64 = 0
+    stale: bool = true
+}
+
+/// One editor window. Fields are private: use the functions of this package.
+pub struct State {
+    pub path: str
+    pub name: str
+    pub error: str
+    priv preview: Option<raster.Preview>
+    priv doc: annotate.Document
+    priv tool: annotate.Tool = .Select
+    priv camera: Camera = .Fit
+    priv scale: f64 = 2.0
+    priv canvas: CanvasSize = CanvasSize { w: 820.0, h: 620.0 }
+    priv texture: Texture = Texture {}
+    priv hex: ui.TextField = ui.TextField {}
+    priv typing: Option<Typing> = .None
+    /// The id of the text field on the canvas, to give it the focus.
+    priv typing_key: ui.Id = ui.NO_KEY
+    priv crop_before: Option<annotate.Rect> = .None
+    priv requests: Vec<Request> = []
+    priv note: Option<Note> = .None
+    priv note_count: u64 = 0
+    priv note_timed: u64 = 0
+    pub busy: str = ""
+    priv space: bool = false
+    priv grab: Option<Spot> = .None
+    priv hover: Option<annotate.Point> = .None
+    priv drag_sent: bool = false
+    /// The press point of the highlighter.
+    priv pressed: Option<annotate.Point> = .None
+    priv saved_revision: u64 = 0
+}
+
+/// A point in the canvas, in view points.
+@derive(Copy, Eq, Show)
+pub struct Spot { pub x: f64, pub y: f64 }
+
+/// Opens a picture file. It does not fail: the window shows the error and `error` has the text.
+pub fn open(path: str) -> State needs { raster.Native } {
+    match try raster.load(path) {
+        .Ok(img) => State { path: path.clone(), ..from_image(move img, base_name(path)) }
+        .Err(e) => State { path: path.clone(), error: e.message(), ..blank(base_name(path)) }
+    }
+}
+
+/// An editor without a picture.
+pub fn empty() -> State { blank("") }
+
+priv fn blank(name: str) -> State {
+    State { path: "", name: name.clone(), error: "", preview: .None, doc: annotate.Document.new(1.0, 1.0) }
+}
+
+/// Opens a picture that is already in memory.
+pub fn from_image(move img: raster.Image, name: str) -> State {
+    let doc = annotate.Document.new(img.w.to_f64(), img.h.to_f64())
+    // A Retina capture has two pixels for each point, so marks start larger.
+    let k = std.num.clamp(img.dpi / 72.0, 1.0, 3.0)
+    doc.set_default(.Rect, .Width { px: 3.0 * k })
+    doc.set_default(.Rect, .FontSize { px: 18.0 * k })
+    let s = State { doc: move doc, preview: .Some(raster.Preview.new(move img)), ..blank(name) }
+    s.sync_hex()
+    s.saved_revision = s.doc.revision
+    s
+}
+
+priv fn base_name(path: str) -> str {
+    let from: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { from = i + 1 } }
+    path[from..].clone()
+}
+
+/// True when there is a picture to edit.
+pub fn State.ready(s: State) -> bool { s.preview.is_some() }
+
+/// The annotation document, for example to store it as JSON.
+pub fn State.document(s: State) -> view annotate.Document { s.doc }
+
+/// Replaces the document, for example with one from `annotate.Document.from_json`.
+pub fn set_document(mut s: State, move doc: annotate.Document) {
+    s.typing = .None
+    s.doc = move doc
+    s.texture.stale = true
+    s.saved_revision = s.doc.revision
+    s.sync_hex()
+}
+
+/// True when the picture changed after the last `mark_saved`.
+pub fn State.is_dirty(s: State) -> bool { s.doc.revision != s.saved_revision && s.doc.can_undo() }
+pub fn mark_saved(mut s: State) { s.saved_revision = s.doc.revision }
+
+/// Takes the requests of the user, oldest first.
+pub fn take_requests(mut s: State) -> Vec<Request> { std.mem.replace(mut s.requests, []) }
+
+/// Shows a short message in the canvas. It goes away after a few seconds.
+pub fn notify(mut s: State, text: str, tone: Tone) {
+    s.note_count += 1
+    s.note = .Some(Note { id: s.note_count, text: text.clone(), tone })
+}
+
+/// Shows that slow work runs. An empty text removes the message.
+pub fn set_busy(mut s: State, text: str) { s.busy = text.clone() }
+
+/// Blurs each rectangle (image pixels) as one undo step. It also ends the busy message.
+pub fn apply_sensitive(mut s: State, rects: [annotate.Rect]) {
+    s.busy = ""
+    let n = s.doc.add_blurs(rects)
+    s.follow_typing()
+    if n == 0 { notify(mut s, "No sensitive text found", .Good) }
+    else if n == 1 { notify(mut s, "1 area is now blurred", .Good) }
+    else { notify(mut s, "${n} areas are now blurred", .Good) }
+}
+
+/// The exact picture to copy, save or share: annotations painted, then cropped.
+pub fn export_image(s: State) -> raster.Image needs { raster.Native } fails { raster.Error } {
+    let .Some(p) = s.preview else { fail .Decode { path: s.path.clone() } }
+    raster.render_cropped(p.source(), s.doc.draw_ops().view_of(), s.doc.crop())?
+}
+
+/// Writes `export_image`. A name that ends in `.jpg` or `.jpeg` gives a JPEG, all others a PNG.
+/// `quality` is 0.0 to 1.0 and is only for JPEG.
+pub fn export_to(s: State, path: str, quality: f64) needs { raster.Native } fails { raster.Error } {
+    let img = export_image(s)?
+    if path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".JPG") { raster.save_jpg(img, path, quality)? }
+    else { raster.save_png(img, path)? }
+}
+
+// Read access for the view
+
+fn State.can_undo(s: State) -> bool { s.doc.can_undo() }
+fn State.can_redo(s: State) -> bool { s.doc.can_redo() }
+fn State.has_crop(s: State) -> bool { s.doc.crop().is_some() }
+fn State.selected_count(s: State) -> u64 { s.doc.selection().len() }
+
+/// True when hidden annotations include a blur or a pixelate mark: the export then shows what it covered.
+pub fn State.is_exposed(s: State) -> bool {
+    if !s.doc.all_hidden() { return false }
+    for l in s.doc.layers() { if l.shape.tool() is .Blur | .Pixelate { return true } }
+    false
+}
+
+/// The part of the image that the canvas shows: all of it while the user crops.
+fn State.frame(s: State) -> annotate.Rect {
+    if s.tool is .Crop { annotate.Rect { x: 0.0, y: 0.0, w: s.doc.w, h: s.doc.h } } else { s.doc.export_rect() }
+}
+
+fn State.viewport(s: State, size: CanvasSize) -> Viewport {
+    let f = s.frame()
+    Viewport.of(s.camera, f.w, f.h, size, s.scale)
+}
+
+/// The image pixel at a canvas point.
+fn State.pixel_at(s: State, at: Spot, size: CanvasSize) -> annotate.Point {
+    let f = s.frame()
+    let (x, y) = s.viewport(size).to_image(at.x, at.y)
+    annotate.Point { x: x + f.x, y: y + f.y }
+}
+
+fn State.first_selected(s: State) -> Option<annotate.Layer> {
+    if s.doc.selection().len() == 0 { return .None }
+    s.doc.layer(s.doc.selection()[0])
+}
+
+/// The tool whose controls the panel shows.
+fn State.shown_tool(s: State) -> annotate.Tool {
+    if s.first_selected() is .Some(l) { l.shape.tool() } else { s.tool }
+}
+
+fn State.shown_style(s: State) -> annotate.Style { s.doc.shown_style(s.tool) }
+
+fn State.shown_emoji(s: State) -> str {
+    if s.first_selected() is .Some(l) { if l.shape is .Emoji { text, .. } { return text.clone() } }
+    s.doc.emoji.clone()
+}
+
+fn State.selection_text(s: State) -> Option<str> {
+    if s.doc.selection().len() != 1 { return .None }
+    let .Some(l) = s.first_selected() else { return .None }
+    let b = l.bounds()
+    .Some("${info_of(l.shape.tool()).name}: ${whole(b.w)} × ${whole(b.h)} px")
+}
+
+/// Shows the current color in the hex field.
+fn State.sync_hex(mut s: State) {
+    let c = s.shown_style().color
+    if parse_hex(s.hex.value) != Option.Some(c) || s.hex.value.len() != 7 { s.hex.set(hex_text(c)) }
+}
+
+/// Closes the text field when the document no longer edits its layer.
+fn State.follow_typing(mut s: State) {
+    let now = s.doc.editing_text()
+    let same = if s.typing is .Some(t) { now == Option.Some(t.id) } else { false }
+    if !same { s.typing = .None }
+}

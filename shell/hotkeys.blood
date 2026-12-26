@@ -1,0 +1,49 @@
+namespace shell
+
+fn set_one(command: str, shortcut: str) -> Option<BindingFault> needs { Mac } {
+    match try parse_checked(shortcut) {
+        .Err(e) => .Some(.Bad { error: e.clone() })
+        .Ok(s) => match Mac.hotkey_set(command, s.code, s.mods) {
+            0 => .None
+            1 => .Some(.UsedHere)
+            2 => .Some(.UsedByMacOs)
+            3 => .Some(.UsedByOtherApp)
+            code => .Some(.System { code })
+        }
+    }
+}
+
+/// Makes this list the full set of global hotkeys. A press posts the event `hotkey` with the
+/// command id. Good bindings work even if others fail; the result names each one that failed.
+pub fn register_hotkeys(list: [Binding]) -> Vec<BindingProblem> needs { Mac } {
+    Mac.hotkey_clear()
+    let out = check_bindings(list)
+    for b in list {
+        let bad = out.any { p => p.command == b.command }
+        if bad || b.shortcut.trim().is_empty() { continue }
+        if set_one(b.command, b.shortcut) is .Some(fault) {
+            out.push(BindingProblem { command: b.command.clone(), shortcut: b.shortcut.clone(), fault: fault.clone() })
+        }
+    }
+    out
+}
+
+/// Sets or replaces one hotkey. When it fails, the old hotkey of the command stays.
+/// An empty shortcut removes the hotkey.
+pub fn set_hotkey(command: str, shortcut: str) needs { Mac } fails { BindingProblem } {
+    if shortcut.trim().is_empty() { let _ = Mac.hotkey_remove(command); return }
+    if set_one(command, shortcut) is .Some(fault) {
+        fail BindingProblem { command: command.clone(), shortcut: shortcut.clone(), fault: fault.clone() }
+    }
+}
+
+pub fn unregister_hotkey(command: str) needs { Mac } { let _ = Mac.hotkey_remove(command) }
+pub fn unregister_all_hotkeys() needs { Mac } { Mac.hotkey_clear() }
+
+/// Opens a small panel that reads the next shortcut. The global hotkeys stop until it closes.
+/// Events: `shortcut.recorded` (read it with `Shortcut.from_payload`), `shortcut.cleared` (the
+/// user pressed Delete) or `shortcut.cancel`. `title` says which command changes.
+pub fn record_shortcut(title: str) needs { Mac } fails { ShellError } { done(Mac.record_shortcut(title))? }
+
+/// Closes the panel and posts `shortcut.cancel`, if it is open.
+pub fn cancel_shortcut() needs { Mac } { Mac.record_cancel() }

@@ -1,0 +1,60 @@
+namespace record
+
+// Records a small window that this test opens, for about two seconds each time. It runs only with
+// COAGULATE_LIVE=1, because it shows a window and needs the screen recording permission.
+
+priv fn wait_for(kind: str, ms: u64) -> Option<str> needs { Rig, native.Events } {
+    for _i in 0..ms / 20 {
+        while native.next_event() is .Some(e) {
+            if e.kind == kind { return .Some(e.payload.clone()) }
+            if e.kind == "record.error" { return .Some("error: ${e.payload}") }
+        }
+        Rig.pump(20)
+    }
+    .None
+}
+
+test "live: the test window is recorded without the controls" {
+    provide { std.sys.Host, Rig, Recorder, native.Events } {
+        if std.sys.Env.var("COAGULATE_LIVE") is .None { return }
+        assert access(.Screen) == .Granted
+        let dir = std.r#test.TempDir.with_prefix("bs-live")?
+        defer std.r#test.TempDir.close(move dir)?
+        let id = Rig.window(200.0, 200.0, 400.0, 240.0, 0xE08030)
+        defer Rig.window_close()
+        Rig.pump(300)
+        for i in 0..2u64 {
+            let mp4 = dir.join("live-$i.mp4")?
+            let target = if i == 0 { Target.Area { x: 220.0, y: 220.0, w: 360.0, h: 200.0 } } else { Target.Window { id: id.to_u32() } }
+            start(Options { path: mp4.clone(), target, cursor: false, system_audio: i == 0 })?
+            assert (try start(Options { path: "/x.mp4" })).is_err()
+            let begun = wait_for("record.started", 9000) ?? "timeout"
+            assert begun == mp4
+            assert Rig.move_controls(300.0, 300.0) == 1
+            Rig.pump(700)
+            pause(true)?
+            assert (wait_for("record.paused", 1000) ?? "") == "1"
+            assert state() == .Paused
+            Rig.pump(800)
+            pause(false)?
+            assert (wait_for("record.paused", 1000) ?? "") == "0"
+            Rig.pump(700)
+            stop()?
+            let done = wait_for("record.done", 9000) ?? "timeout"
+            assert done.starts_with(mp4)
+            assert state() == .Idle
+            let info = probe(mp4)?
+            assert info.duration > 1.2 && info.duration < 1.9
+            assert info.audio_tracks == (if i == 0 { 1 } else { 0 })
+            let png = dir.join("live-$i.png")?
+            poster(mp4, png, info.duration - 0.2, 0)?
+            // The controls are over this place on the screen, but not in the video.
+            let k = info.w.to_f64() / (if i == 0 { 360.0 } else { 400.0 })
+            for x in [20.0f64, 90.0f64, 130.0f64, 200.0f64, 330.0f64] {
+                let got = Rig.pixel(png, 0, (x * k).to_i32(), (100.0 * k).to_i32())
+                if !like(got, 0xE08030, 12) { dbg(x); dbg(got) }
+                assert like(got, 0xE08030, 12)
+            }
+        }
+    }
+}

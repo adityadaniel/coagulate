@@ -1,0 +1,175 @@
+namespace capture
+
+// These tests capture only a small window that they open, and they delete each picture. They pass without a check
+// when Screen Recording permission is off or the test does not run on the main thread.
+
+fn can_run() -> bool needs { Kit, native.System } { Kit.on_main() == 1 && native.System.screen_access() == 1 && native.System.display_count() > 0 && Kit.exclusive() == 1 }
+
+// Opens the test window and gives its rectangle and scale.
+fn open_window(w: i32, h: i32, extra: i32) -> (u32, Rect, f64) needs { Kit, Screen } {
+    let id = Kit.window(w, h, extra).to_u32()
+    let _ = Kit.pump(400)
+    let r = Rect {}
+    for x in windows() { if x.id == id { r = x.rect } }
+    let all = displays()
+    let scale = if display_at(all, r.x, r.y) is .Some(i) { all[i].scale } else { 1.0 }
+    (id, r, scale)
+}
+
+fn pixels_of(r: Rect, scale: f64) -> i64 { size_of((r.w * scale).to_i64(), (r.h * scale).to_i64()) }
+
+test "window capture has native pixels, with and without shadow" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        let (id, r, scale) = open_window(160, 100, 0)
+        defer Kit.window_close()
+        assert r.w == 160.0
+        let p = scratch("live-window.png")
+        start(.WindowId { id }, Options { path: p.clone(), shadow: false })?
+        let e = wait_event(8000)
+        assert e.kind == "capture.done"
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.rect == r
+        assert Kit.size(p) == pixels_of(r, scale)
+        assert Kit.mismatch(p, 0, 0, 1, 6) == 0
+        start(.WindowId { id }, Options { path: p.clone(), shadow: true })?
+        assert wait_event(8000).kind == "capture.done"
+        assert Kit.size(p) > pixels_of(r, scale)
+        assert Kit.corner_alpha(p) == 0
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "rectangle capture is exact, and hide_app leaves our window out" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        let (_, r, scale) = open_window(160, 100, 0)
+        defer Kit.window_close()
+        let p = scratch("live-rect.png")
+        let part = Rect { x: r.x + 10.0, y: r.y + 20.0, w: 80.0, h: 50.0 }
+        start(.Fixed { rect: part }, Options { path: p.clone(), hide_app: false })?
+        assert wait_event(8000).kind == "capture.done"
+        assert Kit.size(p) == pixels_of(part, scale)
+        assert Kit.mismatch(p, (10.0 * scale).to_i64(), (20.0 * scale).to_i64(), 1, 6) == 0
+        start(.Fixed { rect: part }, Options { path: p.clone() })?
+        assert wait_event(8000).kind == "capture.done"
+        assert Kit.mismatch(p, (10.0 * scale).to_i64(), (20.0 * scale).to_i64(), 1, 6) > 1000
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "timed capture hides our windows, counts down and can be cancelled" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        let (_, r, _) = open_window(160, 100, 0)
+        defer Kit.window_close()
+        let _ = Kit.window_level(0)
+        let p = scratch("live-timed.png")
+        start(.Fixed { rect: r }, Options { path: p.clone(), delay: 1 })?
+        assert Kit.window_visible() == 0
+        assert Kit.overlay_count() == 1
+        let _ = Kit.pump(1200)
+        let ticks: Vec<str> = []
+        let last = ""
+        let left: i32 = 8000
+        while left > 0 && last.is_empty() {
+            while true {
+                let .Some(e) = native.next_event() else { break }
+                if e.kind == "capture.tick" { ticks.push(e.payload.clone()) } else { last = e.kind.clone() }
+            }
+            let _ = Kit.pump(20)
+            left -= 20
+        }
+        assert last == "capture.done"
+        assert ticks == ["1", "0"]
+        assert Kit.window_visible() == 1
+        assert Kit.overlay_count() == 0
+        std.sys.Fs.remove(p)?
+
+        start(.Fixed { rect: r }, Options { path: p.clone(), delay: 5 })?
+        let _ = Kit.pump(200)
+        cancel()?
+        let e = wait_event(2000)
+        assert e.kind == "capture.cancel"
+        assert e.payload == "area"
+        assert Kit.window_visible() == 1
+        assert Kit.overlay_count() == 0
+        assert !std.sys.Fs.exists(p)?
+    }
+}
+
+test "scrolling capture saves each frame until the content ends" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        let (_, r, scale) = open_window(200, 150, 400)
+        defer Kit.window_close()
+        let dir = scratch("live-scroll")
+        scroll_area(r, Options { path: dir.clone(), hide_app: false })?
+        let e = wait_event(20000)
+        assert e.kind == "capture.frames"
+        let .Some(f) = parse_frames(e.payload) else { assert false; return }
+        assert f.count == 6 // offsets 0, 90, 180, 270, 360, 400
+        let at: Vec<f64> = [0.0, 90.0, 180.0, 270.0, 360.0, 400.0]
+        let paths = frame_paths(f)
+        for i in 0..paths.len() {
+            assert Kit.size(paths[i]) == pixels_of(r, scale)
+            assert Kit.mismatch(paths[i], 0, (at[i] * scale).to_i64(), 1, 6) == 0
+        }
+        assert Kit.overlay_count() == 0
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "manual scrolling capture ends with Done, or Cancel deletes the frames" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        let (_, r, _) = open_window(200, 150, 400)
+        defer Kit.window_close()
+        let dir = scratch("live-manual")
+        let o = Options { path: dir.clone(), hide_app: false, auto_scroll: false }
+        scroll_area(r, o)?
+        let _ = Kit.pump(1200)
+        finish_scroll()?
+        let e = wait_event(5000)
+        assert e.kind == "capture.frames"
+        assert (parse_frames(e.payload) ?? Frames { folder: "", count: 0 }).count == 1
+        scroll_area(r, o)?
+        let _ = Kit.pump(1200)
+        cancel()?
+        let c = wait_event(5000)
+        assert c.kind == "capture.cancel"
+        assert c.payload == "scroll"
+        assert !std.sys.Fs.exists(frame_path(dir, 1))?
+        std.sys.Fs.remove_tree(dir)?
+    }
+}
+
+test "errors come as events or failures" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() { return }
+        assert (try start(.Fullscreen, Options { path: "relative.png" })) is .Err(.BadOptions)
+        start(.WindowId { id: 4294967295 }, Options { path: scratch("none.png") })?
+        let e = wait_event(8000)
+        assert e.kind == "capture.error"
+        assert parse_failure(e.payload).mode == "window"
+        start(.Display { id: 4000000000 }, Options { path: scratch("none.png") })?
+        assert wait_event(8000).kind == "capture.error"
+        assert !is_active()
+    }
+}
+
+// Covers the screen for less than one second, so it runs only with COAGULATE_LIVE_OVERLAY=1.
+test "live overlay opens on each display and closes" {
+    provide { Kit, Screen, native.System, native.Events, std.sys.Host } {
+        if !can_run() || std.sys.Env.var("COAGULATE_LIVE_OVERLAY").is_none() { return }
+        pick_area("test")?
+        let left: i32 = 1500
+        while left > 0 && Kit.overlay_count() == 0 { let _ = Kit.pump(20); left -= 20 }
+        let count = Kit.overlay_count()
+        let _ = Kit.pump(300)
+        cancel()?
+        assert wait_event(2000).kind == "capture.cancel"
+        assert count == native.System.display_count()
+        assert Kit.overlay_count() == 0
+    }
+}

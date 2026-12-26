@@ -1,0 +1,366 @@
+namespace app
+
+/// The services that the main loop uses.
+pub bundle Mac = {
+    native.Events, native.System, shell.Mac, capture.Screen, record.Recorder, raster.Native
+}
+
+/// Data that only the main loop uses.
+pub struct Core {
+    pub dir: str
+    pub history: shell.History
+    /// The app in front when the capture started, for the file name and the history.
+    pub front: str = ""
+    pub next_editor: u64 = 1
+    /// The history id and the file of the last capture.
+    pub last: str = ""
+    pub record_path: str = ""
+    pub gif_source: str = ""
+    pub key_command: str = ""
+    /// The editor that waits for a folder, or 0 when the settings wait for it.
+    pub folder_for: u64 = 0
+    /// Files that an editor exported, with the history id of the capture.
+    pub exports: Vec<(str, str)> = []
+    /// Pictures that only text recognition uses. They are deleted after it.
+    pub scratch: Vec<str> = []
+    pub quit: bool = false
+}
+
+pub fn say(mut s: State, text: str) needs { shell.Mac } {
+    s.notice = text.clone()
+    let _ = try shell.toast(product_name(), text)
+}
+
+/// A new path for our own copy of a capture, such as `Capture 2026-12-26 19.04.09.png`.
+pub fn temp_path(c: Core, ext: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(c.history.captures_dir())?
+    let stem = shell.file_name("Capture {date} {time}", shell.NameParts { when: shell.now()? })
+    shell.unique_path(c.history.captures_dir(), stem, ext)?
+}
+
+/// Copies the matching history rows to the state.
+pub fn refresh_rows(mut s: State, c: Core) {
+    s.rows = c.history.search(s.query, filter_of(s.filter), 200)
+    s.total = c.history.len()
+}
+
+pub fn build_menu(s: State, c: Core) needs { shell.Mac, capture.Screen } {
+    let displays = [shell.MenuDisplay { id: d.id, name: d.name.clone() } for d in capture.displays()]
+    let recents = [shell.MenuRecent { title: std.path.file_name(e.path) ?? e.path, thumb: e.thumb.clone() } for e in c.history.search("", .All, 8)]
+    // The old menu stays when macOS refuses the new one.
+    let _: Option<()> = try shell.set_menu(shell.standard_menu(s.settings.hotkeys, displays, recents, s.recording))
+}
+
+/// Starts the capture that a command names.
+fn start_capture(command: str, mut s: State, mut c: Core) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let .Some(mode) = capture.mode_for_command(command) else { return }
+    if native.System.screen_access() != 1 {
+        let _ = native.System.request_screen_access()
+        s.screen_ok = false
+        s.launcher = true
+        say(mut s, "Permit screen recording for ${product_name()} in System Settings, then restart it.")
+        return
+    }
+    c.front = ""
+    for w in capture.windows() { if !w.own && w.layer == 0 && c.front.is_empty() { c.front = w.app.clone() } }
+    let is_scroll = mode == .Scroll
+    let path = temp_path(c, if is_scroll { "frames" } else { "png" }) catch { std.sys.IoError { .. } => {
+        say(mut s, "The capture folder cannot be used.")
+        return
+    } }
+    if is_scroll && !capture.accessibility() {
+        let _ = capture.request_accessibility()
+        say(mut s, "Scroll by hand, or permit Accessibility for automatic scrolling.")
+    }
+    let options = capture.Options {
+        path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow
+        delay: if command == "capture.timed" { s.settings.timer_seconds.to_i32() } else { 0 }
+    }
+    match try capture.start(mode, options) {
+        .Ok(_) => {}
+        .Err(.Busy) => {}
+        .Err(.NoScreenAccess) => say(mut s, "Screen access is off.")
+        .Err(_) => say(mut s, "The capture did not start.")
+    }
+}
+
+fn corners() -> [record.Corner; 4] { [.TopLeft, .TopRight, .BottomLeft, .BottomRight] }
+
+fn start_recording(target: record.Target, mut s: State, mut c: Core) needs { Mac, std.sys.Fs, std.sys.Clock } {
+    let r = s.settings.record
+    if r.microphone && record.access(.Microphone) != .Granted {
+        let _ = try record.request_access(.Microphone)
+        say(mut s, "Permit the microphone, then start the recording again.")
+        return
+    }
+    if r.webcam && record.access(.Camera) != .Granted {
+        let _ = try record.request_access(.Camera)
+        say(mut s, "Permit the camera, then start the recording again.")
+        return
+    }
+    let path = temp_path(c, "mp4") catch { std.sys.IoError { .. } => { say(mut s, "The capture folder cannot be used."); return } }
+    let o = record.Options {
+        path: path.clone(), target, fps: r.fps.to_u32(), cursor: r.cursor, system_audio: r.system_audio, microphone: r.microphone
+        webcam: record.Webcam { on: r.webcam, corner: corners()[std.num.min(r.webcam_corner, 3)], shape: if r.webcam_round { .Circle } else { .Rounded } }
+        effects: record.Effects { halo: r.halo, clicks: r.clicks, keys: r.keys }
+    }
+    match try record.start(o) {
+        .Ok(_) => { c.record_path = path; s.recording = true }
+        .Err(e) => say(mut s, e.message)
+    }
+}
+
+/// Does one command from the menu, a hotkey or a window.
+pub fn run_command(command: str, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if command.starts_with("capture.") { start_capture(command, mut s, mut c); return }
+    if command.starts_with("open.recent:") {
+        let n = std.num.parse_u64(command[12..command.len()]) ?? 0
+        let list = c.history.search("", .All, n + 1)
+        if n < list.len() { open_entry(list[n], mut s, mut c) }
+        return
+    }
+    match command {
+        "record.toggle" | "record.screen" => {
+            if record.state() != .Idle {
+                if (try record.stop()) is .Err(e) { say(mut s, e.message) }
+            } else if command == "record.screen" {
+                start_recording(.Display { id: 0 }, mut s, mut c)
+            } else {
+                if (try capture.pick_area("record")) is .Err(_) { say(mut s, "The recording area cannot be selected now.") }
+            }
+        }
+        "open.launcher" => { s.launcher = true; shell.activate() }
+        "open.history" => { refresh_rows(mut s, c); s.history = true; shell.activate() }
+        "open.settings" => { s.settings_open = true; shell.activate() }
+        "access.screen" => {
+            let _ = native.System.request_screen_access()
+            s.screen_ok = native.System.screen_access() == 1
+            if !s.screen_ok { let _ = try shell.open_url("x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") }
+        }
+        "app.restart" => {
+            // The same checks as for "quit": a recording or unsaved work stops the restart.
+            run_command("quit", mut s, mut c)
+            if c.quit && native.System.relaunch() == 0 { c.quit = false; say(mut s, "Quit ${product_name()}, then open it again.") }
+        }
+        "pins.unlock" => share.unlock_pins()
+        "pins.close" => share.unpin_all()
+        "quit" => {
+            if record.state() != .Idle { let _ = try record.stop(); say(mut s, "The recording stops first. Then quit again.") }
+            else if !unsaved_work(mut s) { c.quit = true }
+        }
+        _ => {}
+    }
+}
+
+/// Opens an image in an editor, and a video or a GIF in its default app.
+pub fn open_entry(e: shell.Entry, mut s: State, mut c: Core) needs { shell.Mac, raster.Native, std.sys.Fs } {
+    if shell.is_missing(e) { say(mut s, "The file is not there now."); return }
+    if e.kind != .Image {
+        if (try shell.open_file(e.path)) is .Err(err) { say(mut s, err.text) }
+        return
+    }
+    for w in s.editors { if w.entry == e.id { shell.activate(); return } }
+    s.editors.push(EditorWindow { id: c.next_editor, entry: e.id.clone(), state: editor.open(e.path) })
+    c.next_editor += 1
+    shell.activate()
+}
+
+/// Puts a file in the history and does the actions that the settings select.
+pub fn accept(path: str, kind: shell.MediaKind, mode: str, w: u64, h: u64, duration_ms: u64, mut s: State, mut c: Core)
+    needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } fails { std.sys.IoError } {
+    let id = c.history.add(shell.Entry { path: path.clone(), kind, mode: mode.clone(), app: c.front.clone(), time_ms: shell.now_ms(), w, h, duration_ms })?
+    c.last = id.clone()
+    let thumb = c.history.thumb_path(id)
+    std.sys.Fs.make_dir_all(c.history.thumbs_dir())?
+    if make_thumb(path, kind, thumb) { let _ = c.history.set_thumb(id, thumb)? }
+    let _ = c.history.prune(s.settings.history_limit)?
+    let _ = try shell.play_sound(s.settings.sound_name, s.settings.sounds)
+    if s.settings.save_after_capture { let _ = save_copy(path, mode, w, h, mut s, c) }
+    if kind == .Image && s.settings.copy_after_capture { copy_picture(path, mut s) }
+    if s.settings.show_quick_panel { show_quick(path, if kind == .Image { path } else { thumb }, mut s) }
+    else if kind == .Image { let .Some(e) = c.history.get(id) else { return }; open_entry(e, mut s, mut c) }
+    refresh_rows(mut s, c)
+    build_menu(s, c)
+}
+
+fn make_thumb(path: str, kind: shell.MediaKind, out: str) -> bool needs { raster.Native, record.Recorder } {
+    if kind == .Video { return (try record.poster(path, out, 0.0, 320)).is_ok() }
+    match try raster.load(path) {
+        .Err(_) => false
+        .Ok(img) => match try raster.thumbnail(img, 320, 200) {
+            .Err(_) => false
+            .Ok(small) => (try raster.save_png(small, out)).is_ok()
+        }
+    }
+}
+
+/// Saves a copy with the user's name rule, folder and format. Returns the new path.
+pub fn save_copy(path: str, mode: str, w: u64, h: u64, mut s: State, c: Core) -> Option<str>
+    needs { shell.Mac, raster.Native, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let is_png = path.ends_with(".png")
+    let ext = if is_png { s.settings.format.ext() } else { path[path.len() - 3..path.len()].clone() }
+    let out = try {
+        let dir = s.settings.save_dir()?
+        s.settings.next_path(dir, shell.NameParts { app: c.front.clone(), mode: mode.clone(), w, h, when: shell.now()? }, ext)?
+    } catch {
+        NotFound { .. } => { say(mut s, "The home folder is not known."); return .None }
+        std.sys.IoError { .. } => { say(mut s, "The save folder cannot be used."); return .None }
+    }
+    s.dirty = true
+    let saved = if is_png && s.settings.format == .Jpg {
+        try { let img = raster.load(path)?; raster.save_jpg(img, out, s.settings.jpeg_quality.to_f64() / 100.0)?; true } catch { e => { say(mut s, e.message()); return .None } }
+    } else {
+        try { std.sys.Fs.write(out, std.sys.Fs.read(path)?)?; true } catch { std.sys.IoError { .. } => false }
+    }
+    if !saved { say(mut s, "The file was not saved."); return .None }
+    .Some(out)
+}
+
+/// Handles one event from the native code.
+pub fn handle_event(e: native.Event, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let f = e.payload.split("\t")
+    match e.kind {
+        "menu" | "hotkey" => run_command(e.payload, mut s, mut c)
+        "capture.done" => {
+            let .Some(d) = capture.parse_done(e.payload) else { say(mut s, "The capture result is not valid."); return }
+            finish_capture(d, mut s, mut c)
+        }
+        "capture.frames" => {
+            let .Some(frames) = capture.parse_frames(e.payload) else { say(mut s, "No frames were captured."); return }
+            finish_scroll(frames, mut s, mut c)
+        }
+        "capture.error" => say(mut s, capture.parse_failure(e.payload).message)
+        "area.picked" => if capture.parse_picked(e.payload) is .Some(p) {
+            let r = p.rect
+            if p.purpose == "record" { start_recording(.Area { x: r.x, y: r.y, w: r.w, h: r.h }, mut s, mut c) }
+        }
+        "record.started" => { s.recording = true; build_menu(s, c) }
+        "record.tick" => { let _ = try shell.show_recording(std.num.parse_u64(e.payload) ?? 0) }
+        // The user moved the camera picture to a different corner.
+        "record.webcam" => for ix in 0..4 { if corners()[ix].name() == e.payload { s.settings.record.webcam_corner = ix; s.dirty = true } }
+        "record.done" => { end_recording(mut s, c); add_video(f[0], "recording", mut s, mut c) }
+        "record.error" => { end_recording(mut s, c); say(mut s, e.payload) }
+        "trim.done" => { s.progress = ""; add_video(f[0], "trimmed", mut s, mut c) }
+        "trim.error" | "gif.error" => { s.progress = ""; say(mut s, e.payload) }
+        "gif.progress" => s.progress = "Making the GIF: ${e.payload}%"
+        "gif.done" => {
+            s.progress = ""
+            let size = raster.size(f[0]) ?? raster.ImageSize { w: 0, h: 0, dpi: 72.0 }
+            keep(f[0], .Gif, "gif", size.w, size.h, 0, mut s, mut c)
+        }
+        "folder.picked" => {
+            if c.folder_for == 0 { s.settings.save_folder = e.payload.clone(); s.dirty = true }
+            else { save_editor(c.folder_for, e.payload, mut s, c) }
+            c.folder_for = 0
+        }
+        "shortcut.recorded" => match try shell.Shortcut.from_payload(e.payload) {
+            .Ok(k) => { s.settings.set_shortcut(c.key_command, k.text()); s.dirty = true; apply_keys(mut s); build_menu(s, c) }
+            .Err(err) => say(mut s, err.message())
+        }
+        "shortcut.cleared" => { s.settings.set_shortcut(c.key_command, ""); s.dirty = true; apply_keys(mut s); build_menu(s, c) }
+        _ => sharing_event(e, mut s, mut c)
+    }
+}
+
+pub fn apply_keys(mut s: State) needs { shell.Mac } { s.key_problems = shell.register_hotkeys(s.settings.hotkeys) }
+
+fn end_recording(mut s: State, c: Core) needs { shell.Mac, capture.Screen } {
+    s.recording = false
+    let _ = try shell.hide_recording()
+    build_menu(s, c)
+}
+
+/// `accept`, with a message when the history cannot be written.
+pub fn keep(path: str, kind: shell.MediaKind, mode: str, w: u64, h: u64, ms: u64, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if (try accept(path, kind, mode, w, h, ms, mut s, mut c)) is .Err(_) { say(mut s, "The capture is in ${path}, but the history was not saved.") }
+}
+
+fn add_video(path: str, mode: str, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    match try record.probe(path) {
+        .Ok(i) => keep(path, .Video, mode, i.w.to_u64(), i.h.to_u64(), (i.duration * 1000.0).to_u64(), mut s, mut c)
+        .Err(e) => say(mut s, e.message)
+    }
+}
+
+fn finish_capture(d: capture.Done, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    if d.mode == "lasso" && d.points.len() >= 3 {
+        let corners = [annotate.Point { x: p.x, y: p.y } for p in d.points]
+        let cut = try { let img = raster.load(d.path)?; raster.save_png(raster.mask_polygon(img, corners)?, d.path)?; "" } catch { e => e.message() }
+        if !cut.is_empty() { say(mut s, cut); return }
+    }
+    if d.mode == "ocr" { c.scratch.push(d.path.clone()); read_text(d.path, mut s); return }
+    let size = raster.size(d.path) catch { e => { say(mut s, e.message()); return } }
+    keep(d.path, .Image, d.mode, size.w, size.h, 0, mut s, mut c)
+}
+
+fn finish_scroll(frames: capture.Frames, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let paths = capture.frame_paths(frames)
+    let out = temp_path(c, "png") catch { std.sys.IoError { .. } => { say(mut s, "The capture folder cannot be used."); return } }
+    // TODO: the join runs on the main thread, so the windows wait for it on a very long page.
+    match try raster.stitch_files(paths, out) {
+        .Ok(size) => {
+            for p in paths { let _ = try std.sys.Fs.remove(p) }
+            let _ = try std.sys.Fs.remove(frames.folder)
+            keep(out, .Image, "scroll", size.w, size.h, 0, mut s, mut c)
+        }
+        // The frames stay, so that the user does not lose the capture.
+        .Err(e) => say(mut s, "${e.message()} The separate pictures are in ${frames.folder}.")
+    }
+}
+
+/// Does the work that a window asked for.
+pub fn do_work(move msg: Msg, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    match move msg {
+        .Run { command } => run_command(command, mut s, mut c)
+        .Filter { .. } => refresh_rows(mut s, c)
+        .PickFolder => { c.folder_for = 0; let _ = try shell.choose_folder(s.settings.save_dir() ?? "/", "Save captures here") }
+        .RecordKey { command } => {
+            c.key_command = command.clone()
+            if (try shell.record_shortcut(command_name(command))) is .Err(e) { say(mut s, e.text) }
+        }
+        .ClearKey { command } => { s.settings.set_shortcut(command, ""); s.dirty = true; apply_keys(mut s); build_menu(s, c) }
+        .Toggle { flag } => match flag {
+            .Dock => { let _ = try shell.set_dock_visible(s.settings.show_dock_icon) }
+            .Login => if (try shell.set_launch_at_login(s.settings.launch_at_login)) is .Err(e) {
+                s.settings.launch_at_login = !s.settings.launch_at_login
+                say(mut s, e.text)
+            }
+            _ => sharing_changed(mut s, c)
+        }
+        .SetService { .. } => { sharing_changed(mut s, c); check_secret(mut s) }
+        .SaveSecret => save_secret(mut s)
+        .Close { win } => if win is .Editor { id } { close_editor(id, mut s) }
+        .Do { act, id } => if c.history.get(id) is .Some(e) { act_on(act, e, mut s, mut c) }
+        _ => {}
+    }
+}
+
+fn act_on(act: Act, e: shell.Entry, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    match act {
+        .Open => open_entry(e, mut s, mut c)
+        .Copy => copy_file(e, mut s)
+        .Pin => pin_picture(e.path, mut s)
+        .Upload => upload_file(e.path, mut s, c)
+        .ReadText => read_text(e.path, mut s)
+        .Reveal => if (try shell.reveal(e.path)) is .Err(err) { say(mut s, err.text) }
+        .Gif | .Trim => {
+            let out = temp_path(c, if act == .Gif { "gif" } else { "mp4" }) catch { std.sys.IoError { .. } => { say(mut s, "The capture folder cannot be used."); return } }
+            let start = s.trim_start.to_f64()
+            let end = s.trim_end.to_f64()
+            let g = s.settings.gif
+            let r = if act == .Gif {
+                try record.export_gif(e.path, out, record.GifOptions { start, end, fps: g.fps.to_u32(), max_width: g.max_width.to_u32(), loops: if g.loop_forever { 0 } else { 1 } })
+            } else { try record.trim(e.path, out, start, end) }
+            match r { .Ok(_) => s.progress = "Working…", .Err(err) => say(mut s, err.message) }
+        }
+        .Forget | .Delete => {
+            match try c.history.remove(e.id, act == .Delete) {
+                .Ok(.FileNotOurs) => say(mut s, "Removed from the list. The file stays, because it is in your own folder.")
+                .Ok(_) => {}
+                .Err(_) => say(mut s, "The history was not changed.")
+            }
+            refresh_rows(mut s, c)
+            build_menu(s, c)
+        }
+    }
+}

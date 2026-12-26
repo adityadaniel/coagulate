@@ -1,0 +1,138 @@
+namespace share
+
+@derive(Copy, Eq, Show) pub enum Corner { BottomLeft, BottomRight, TopLeft, TopRight }
+
+/// `dismiss_s` of 0 keeps the panel until the user closes it.
+@derive(Copy) pub struct QuickOptions {
+    pub corner: Corner = .BottomRight
+    pub width: f64 = 236.0
+    pub dismiss_s: f64 = 8.0
+}
+
+/// Shows the quick-access panel for a new capture and returns its id. More panels stack.
+/// Its buttons post `quick` with an action id, the path and the panel id. The action ids are
+/// `copy`, `save`, `edit`, `pin`, `upload`, `ocr`, `close`, `drag` and `timeout`.
+/// The panel closes itself after `edit`, `pin`, `close`, `drag` and `timeout`.
+pub fn quick_show(path: str, options: QuickOptions) -> i32 needs { Native } fails { ShareError } {
+    check_path("quick", path)?
+    let corner = match options.corner { .BottomLeft => 0i32, .BottomRight => 1, .TopLeft => 2, .TopRight => 3 }
+    checked("quick", Native.quick_show(path, corner, options.width, options.dismiss_s))?
+}
+
+/// Closes one panel. `false` when there is no such panel.
+pub fn quick_close(id: i32) -> bool needs { Native } { id > 0 && Native.quick_close(id) == 1 }
+
+pub fn quick_close_all() needs { Native } { let _ = Native.quick_close(0) }
+
+/// The ids of the open quick-access panels, oldest first.
+pub fn quick_ids() -> Vec<i32> needs { Native } {
+    let ids: Vec<i32> = []
+    for line in read_list(false).lines() {
+        let id = std.num.parse_i32(line) ?? 0
+        if id > 0 { ids.push(id) }
+    }
+    ids
+}
+
+/// The fields of one `quick` event.
+pub struct QuickAction { pub action: str, pub path: str, pub id: i32 }
+
+pub fn parse_quick(payload: str) -> Option<QuickAction> {
+    let f = payload.split("\t")
+    if f.len() != 3 { return .None }
+    .Some(QuickAction { action: f[0].clone(), path: f[1].clone(), id: std.num.parse_i32(f[2]) ?? 0 })
+}
+
+/// Options for a new pin. `at` is the top-left corner in global points; `.None` centres the pin.
+@derive(Copy) pub struct PinOptions {
+    pub at: Option<(f64, f64)> = .None
+    pub scale: f64 = 1.0
+    pub opacity: f64 = 1.0
+    /// Fade to `fade_to` while the pointer is away.
+    pub auto_fade: bool = false
+    pub fade_to: f64 = 0.25
+    /// Clicks go through to the window below. Hold Option over the pin to reach it.
+    pub locked: bool = false
+}
+
+/// One open pin. The rectangle is in global points, top-left origin.
+pub struct Pin {
+    pub id: i32
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub opacity: f64
+    pub auto_fade: bool
+    pub locked: bool
+    pub path: str
+}
+
+/// Pins an image above all windows and returns the pin id. Posts `pin.edit` (id, path) on a
+/// double-click and `pin.closed` (id) when it closes, for any reason.
+pub fn pin(path: str, options: PinOptions) -> i32 needs { Native } fails { ShareError } {
+    check_path("pin", path)?
+    let flags: i32 = 0
+    if options.auto_fade { flags = flags + 1 }
+    if options.locked { flags = flags + 2 }
+    let x = 0.0
+    let y = 0.0
+    if options.at is .Some(p) {
+        x = p.0
+        y = p.1
+        flags = flags + 4
+    }
+    checked("pin", Native.pin(path, x, y, options.scale, options.opacity, options.fade_to, flags))?
+}
+
+/// Closes one pin. `false` when there is no such pin.
+pub fn unpin(id: i32) -> bool needs { Native } { id > 0 && Native.unpin(id) == 1 }
+
+pub fn unpin_all() needs { Native } { let _ = Native.unpin(0) }
+
+pub fn pin_set_opacity(id: i32, opacity: f64) needs { Native } fails { ShareError } {
+    let _ = checked("pin", Native.pin_set(id, 0, opacity))?
+}
+
+pub fn pin_set_auto_fade(id: i32, on: bool) needs { Native } fails { ShareError } {
+    let _ = checked("pin", Native.pin_set(id, 1, if on { 1.0 } else { 0.0 }))?
+}
+
+pub fn pin_set_locked(id: i32, on: bool) needs { Native } fails { ShareError } {
+    let _ = checked("pin", Native.pin_set(id, 2, if on { 1.0 } else { 0.0 }))?
+}
+
+/// Makes every pin answer to the mouse again.
+pub fn unlock_pins() needs { Native } {
+    for p in pins() { let _ = Native.pin_set(p.id, 2, 0.0) }
+}
+
+/// The open pins, oldest first.
+pub fn pins() -> Vec<Pin> needs { Native } {
+    let out: Vec<Pin> = []
+    for line in read_list(true).lines() {
+        let f = line.split("\t")
+        if f.len() != 9 { continue }
+        out.push(Pin {
+            id: std.num.parse_i32(f[0]) ?? 0
+            x: std.num.parse_f64(f[1]) ?? 0.0
+            y: std.num.parse_f64(f[2]) ?? 0.0
+            w: std.num.parse_f64(f[3]) ?? 0.0
+            h: std.num.parse_f64(f[4]) ?? 0.0
+            opacity: std.num.parse_f64(f[5]) ?? 1.0
+            auto_fade: f[6] == "1"
+            locked: f[7] == "1"
+            path: f[8].clone()
+        })
+    }
+    out
+}
+
+priv fn read_list(of_pins: bool) -> str needs { Native } {
+    loop (cap: u64 = 2048) {
+        let buf: Vec<u8> = Vec.filled(cap, 0u8)
+        let n = if of_pins { Native.pin_list(mut buf) } else { Native.quick_list(mut buf) }
+        if n <= cap.to_i64() { break text_of(buf, n) }
+        continue(n.to_u64())
+    }
+}

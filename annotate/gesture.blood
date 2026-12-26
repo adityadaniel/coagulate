@@ -1,0 +1,280 @@
+namespace annotate
+
+/// What a gesture did.
+@derive(Copy, Eq, Show)
+pub enum GestureResult {
+    /// Nothing changed: for example, a click with a box tool.
+    Nothing
+    /// A new layer, which is now selected.
+    Created { id: u64 }
+    /// A layer or the crop changed.
+    Changed
+    /// The user can type now. Use `set_text`, then `finish_text_edit`.
+    EditText { id: u64 }
+}
+
+priv const LENS_ZOOM: f64 = 2.0
+
+/// Starts a pointer gesture. `tolerance` is the reach of the pointer in image pixels (for example
+/// 6 divided by the zoom of the view).
+pub fn Document.begin(mut d: Document, tool: Tool, p: Point, mods: Mods, tolerance: f64) {
+    let _ = d.finish_text_edit()
+    d.cancel()
+    d.live = ""
+    if !p.is_finite() { return }
+    match tool {
+        .Select => begin_select(mut d, p, mods, tolerance),
+        .Crop => begin_crop(mut d, p, tolerance),
+        .Text => {
+            if d.hit_test(p, tolerance) is .Some(id) {
+                if d.start_text_edit(id) { return }
+            }
+            begin_draw(mut d, tool, p)
+        }
+        _ => begin_draw(mut d, tool, p),
+    }
+}
+
+priv fn start_drag(mut d: Document, kind: DragKind, p: Point) {
+    let picked = d.selected.clone()
+    d.drag = .Some(Drag { kind, start: p, last: p, before: d.now.clone(), picked })
+}
+
+priv fn begin_select(mut d: Document, p: Point, mods: Mods, tolerance: f64) {
+    if d.selected.len() == 1 {
+        if d.handle_at(p, tolerance) is .Some(handle) {
+            let id = d.selected[0]
+            start_drag(mut d, .Resize { id, handle }, p)
+            return
+        }
+    }
+    let .Some(id) = d.hit_test(p, tolerance) else {
+        if !mods.shift { d.selected.clear() }
+        start_drag(mut d, .Marquee, p)
+        return
+    }
+    let was = d.selected.contains(id)
+    if mods.shift && was {
+        d.selected.retain { x => x != id }
+        return
+    }
+    if !was {
+        if !mods.shift { d.selected.clear() }
+        d.selected.push(id)
+    }
+    start_drag(mut d, .Move, p)
+}
+
+priv fn begin_crop(mut d: Document, p: Point, tolerance: f64) {
+    if nearest_handle(d.crop_handles(), p, tolerance) is .Some(handle) {
+        start_drag(mut d, .CropResize { handle }, p)
+        return
+    }
+    if d.now.crop is .Some(r) {
+        if r.contains(p) {
+            start_drag(mut d, .CropMove, p)
+            return
+        }
+    }
+    start_drag(mut d, .CropNew, p)
+}
+
+priv fn begin_draw(mut d: Document, tool: Tool, p: Point) {
+    let id = d.next_id
+    d.next_id = id + 1
+    start_drag(mut d, .Draw { tool, id }, p)
+    let shape = drawn_shape(d, tool, p, p, Mods.none())
+    d.now.layers.push(Layer { id, shape, style: d.default_style(tool), hidden: false })
+    d.now.hide_all = false
+    d.selected = [id]
+    d.revision = d.revision + 1
+}
+
+/// The shape that a drag from `start` to `p` makes. A pen path gets its points in `drag`.
+priv fn drawn_shape(d: Document, tool: Tool, start: Point, p: Point, mods: Mods) -> Shape {
+    let end = if mods.shift { snap_angle(start, p) } else { p }
+    match tool {
+        .Arrow => return .Arrow { a: start, b: end },
+        .Line => return .Line { a: start, b: end },
+        .Pen => return .Pen { points: if start == end { [start] } else { [start, end] } },
+        .Magnifier => return new_magnifier(d, start, start.dist(p)),
+        .Step => return .Step { center: p },
+        .Text => {
+            let size = estimate_text("", d.style.font_size)
+            return .Text { rect: Rect { x: p.x, y: p.y - size.h / 2.0, w: size.w, h: size.h }, text: "" }
+        }
+        .Emoji => {
+            let side = d.style.font_size * 2.0
+            return .Emoji { rect: circle_rect(p, side / 2.0), text: d.emoji.clone() }
+        }
+        .Select | .Crop | .Rect | .RoundRect | .Ellipse | .Blur | .Pixelate | .Highlight => {}
+    }
+    let corner = if mods.shift { snap_square(start, p) } else { p }
+    // With `alt` the start is the center. The highlighter uses `alt` to turn snapping off.
+    let origin = if mods.alt && !(tool is .Highlight) {
+        Point { x: 2.0 * start.x - corner.x, y: 2.0 * start.y - corner.y }
+    } else { start }
+    let rect = Rect.from_corners(origin, corner)
+    match tool {
+        .RoundRect => .RoundRect { rect, radius: 12.0 },
+        .Ellipse => .Ellipse { rect },
+        .Blur => .Blur { rect },
+        .Pixelate => .Pixelate { rect },
+        .Highlight => .Highlight { rect: if mods.alt { rect } else { snap_drawn(d, rect) ?? rect } },
+        _ => .Rect { rect },
+    }
+}
+
+/// Puts the lens next to the source, on the side with more space.
+priv fn new_magnifier(d: Document, source: Point, radius: f64) -> Shape {
+    let away = (radius + radius * LENS_ZOOM) * 0.8 + 8.0
+    let lens = Point {
+        x: source.x + (if source.x > d.w / 2.0 { 0.0 - away } else { away })
+        y: source.y + (if source.y > d.h / 2.0 { 0.0 - away } else { away })
+    }
+    .Magnifier { source, radius, lens, zoom: LENS_ZOOM }
+}
+
+/// Is a drawn shape too small to keep?
+priv fn too_small(s: Shape) -> bool {
+    match s {
+        .Arrow { a, b } | .Line { a, b } => a.dist(b) < 2.0,
+        .Pen { points } => {
+            let r = points_bounds(points)
+            std.f64.max(r.w, r.h) < 1.0
+        }
+        .Magnifier { radius, .. } => radius < MIN_LENS,
+        .Rect { rect } | .Ellipse { rect } | .Blur { rect } | .Pixelate { rect } | .Highlight { rect } => rect.w < 1.0 || rect.h < 1.0,
+        .RoundRect { rect, .. } => rect.w < 1.0 || rect.h < 1.0,
+        .Text { .. } | .Step { .. } | .Emoji { .. } => false,
+    }
+}
+
+/// Moves the pointer. The document shows the result at once.
+pub fn Document.drag(mut d: Document, p: Point, mods: Mods) {
+    if !p.is_finite() { return }
+    let .Some(g) = std.mem.replace(mut d.drag, .None) else { return }
+    drag_to(mut d, g, p, mods)
+    g.last = p
+    if !(g.kind is .Marquee) { d.revision = d.revision + 1 }
+    d.drag = .Some(move g)
+}
+
+priv fn drag_to(mut d: Document, g: Drag, p: Point, mods: Mods) {
+    let dx = p.x - g.start.x
+    let dy = p.y - g.start.y
+    match g.kind {
+        .Draw { tool, id } => {
+            let .Some(i) = index_of(d, id) else { return }
+            if tool is .Pen && !mods.shift {
+                let .Pen { points } = d.now.layers[i].shape.clone() else { return }
+                // Skip points that are too near to matter.
+                if points[points.len() - 1].dist(p) >= 1.0 {
+                    points.push(p)
+                    d.now.layers[i].shape = .Pen { points }
+                }
+                return
+            }
+            d.now.layers[i].shape = drawn_shape(d, tool, g.start, p, mods)
+        }
+        .Move => {
+            let level = dx.abs() >= dy.abs()
+            let mx = if mods.shift && !level { 0.0 } else { dx }
+            let my = if mods.shift && level { 0.0 } else { dy }
+            for i in 0..g.before.layers.len() {
+                if g.picked.contains(g.before.layers[i].id) || d.selected.contains(g.before.layers[i].id) {
+                    d.now.layers[i].shape = g.before.layers[i].shape.moved(mx, my)
+                }
+            }
+        }
+        .Resize { id, handle } => {
+            let .Some(i) = index_of(d, id) else { return }
+            d.now.layers[i] = g.before.layers[i].drag_handle(handle, dx, dy, mods.shift)
+        }
+        .Marquee => {
+            let area = Rect.from_corners(g.start, p)
+            let picked = g.picked.clone()
+            for l in d.now.layers {
+                if d.is_visible(l) && !picked.contains(l.id) && touches(area, l.bounds()) { picked.push(l.id) }
+            }
+            d.selected = move picked
+        }
+        .CropNew => {
+            let corner = if mods.shift { snap_square(g.start, p) } else { p }
+            d.now.crop = clean_crop(d, Rect.from_corners(g.start, corner))
+        }
+        .CropMove => {
+            let .Some(r) = g.before.crop else { return }
+            let x = std.f64.clamp((r.x + dx).round(), 0.0, std.f64.max(d.w - r.w, 0.0))
+            let y = std.f64.clamp((r.y + dy).round(), 0.0, std.f64.max(d.h - r.h, 0.0))
+            d.now.crop = .Some(Rect { x, y, w: r.w, h: r.h })
+        }
+        .CropResize { handle } => {
+            let .Some(r) = g.before.crop else { return }
+            if clean_crop(d, drag_rect(r, handle, dx, dy, mods.shift)) is .Some(c) { d.now.crop = .Some(c) }
+        }
+    }
+}
+
+/// Do two boxes touch? A level line has a box without a height and also counts.
+priv fn touches(a: Rect, b: Rect) -> bool {
+    a.x <= b.right() && b.x <= a.right() && a.y <= b.bottom() && b.y <= a.bottom()
+}
+
+/// The selection box that the user drags now.
+pub fn Document.marquee(d: Document) -> Option<Rect> {
+    if d.drag is .Some(g) {
+        if g.kind is .Marquee { return .Some(Rect.from_corners(g.start, g.last)) }
+    }
+    .None
+}
+
+/// Is a gesture active?
+pub fn Document.is_dragging(d: Document) -> bool { d.drag.is_some() }
+
+/// Ends the gesture at `p`. The full gesture is one undo step. A gesture that makes a shape
+/// without a size leaves the document as it was.
+pub fn Document.end(mut d: Document, p: Point, mods: Mods) -> GestureResult {
+    if d.edit is .Some(e) { return .EditText { id: e.id } }
+    d.drag(p, mods)
+    let .Some(g) = std.mem.replace(mut d.drag, .None) else { return .Nothing }
+    let Drag { kind, start, last, before, .. } = move g
+    match kind {
+        .Draw { tool, id } => {
+            let .Some(i) = index_of(d, id) else { return .Nothing }
+            if tool is .Highlight && !mods.alt && start.dist(last) < 3.0 {
+                if d.snap_rect(start) is .Some(rect) { d.now.layers[i].shape = .Highlight { rect } }
+            }
+            if too_small(d.now.layers[i].shape) {
+                restore(mut d, move before)
+                return .Nothing
+            }
+            if tool is .Text {
+                d.edit = .Some(TextEdit { id, before, created: true })
+                return .EditText { id }
+            }
+            let _ = commit(mut d, move before)
+            .Created { id }
+        }
+        .Marquee => .Nothing,
+        .CropNew => {
+            if d.now.crop.is_none() {
+                restore(mut d, move before)
+                return .Nothing
+            }
+            if d.now.crop == Option.Some(Rect { x: 0.0, y: 0.0, w: d.w, h: d.h }) { d.now.crop = .None }
+            if commit(mut d, move before) { .Changed } else { .Nothing }
+        }
+        .Move | .Resize { .. } | .CropMove | .CropResize { .. } => {
+            if commit(mut d, move before) { .Changed } else { .Nothing }
+        }
+    }
+}
+
+/// Stops the gesture and puts the document back, for example after the Escape key.
+pub fn Document.cancel(mut d: Document) {
+    let .Some(g) = std.mem.replace(mut d.drag, .None) else { return }
+    let Drag { kind, before, picked, .. } = move g
+    restore(mut d, move before)
+    if kind is .Marquee | .Draw { .. } { d.selected = move picked }
+}

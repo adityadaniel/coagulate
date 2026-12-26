@@ -1,0 +1,135 @@
+namespace share
+
+priv fn found(s: str) -> Vec<str> {
+    let out = ["${m.kind}=${s[m.start..m.end]}" for m in scan_text(s)]
+    out.sort()
+    out
+}
+
+priv fn expect(s: str, want: str) {
+    let got = std.text.join(found(s), "|").replace("SensitiveKind.", "").replace("share.", "")
+    if got != want { dbg("input: $s got: $got want: $want") }
+    assert got == want
+}
+
+test "personal data" {
+    expect("Mail jane.doe+x@mail.example.co.uk, now", "Email=jane.doe+x@mail.example.co.uk")
+    expect("Call (212) 555-0147 today", "Phone=(212) 555-0147")
+    expect("212-555-0147", "Phone=212-555-0147")
+    expect("1-212-555-0147 x", "Phone=1-212-555-0147")
+    expect("+44 20 7946 0958", "Phone=+44 20 7946 0958")
+    expect("+6281234567890", "Phone=+6281234567890")
+    expect("0812-3456-7890", "Phone=0812-3456-7890")
+    expect("Phone: 5550147", "Phone=5550147")
+    expect("SSN 123-45-6789", "Ssn=123-45-6789")
+    expect("ssn: 123456789", "Ssn=123456789")
+}
+
+test "payment data" {
+    expect("4242 4242 4242 4242  12/27", "Card=4242 4242 4242 4242")
+    expect("Card 4111-1111-1111-1111", "Card=4111-1111-1111-1111")
+    expect("3782 822463 10005", "Card=3782 822463 10005")
+    expect("5555555555554444", "Card=5555555555554444")
+    expect("CVV: 123", "Card=123")
+    expect("4242 4242 4242 4243", "")
+    expect("IBAN GB82 WEST 1234 5698 7654 32 is ok", "Iban=GB82 WEST 1234 5698 7654 32")
+    expect("DE89370400440532013000", "Iban=DE89370400440532013000")
+    expect("DE88370400440532013000", "")
+    assert is_card_number("6011 1111 1111 1117") && !is_card_number("0000 0000 0000 0000")
+}
+
+test "addresses of computers" {
+    expect("ssh 203.0.113.42:22", "IpAddress=203.0.113.42")
+    expect("addr 2001:db8::8a2e:370:7334 up", "IpAddress=2001:db8::8a2e:370:7334")
+    expect("fe80:0:0:0:204:61ff:fe9d:f156", "IpAddress=fe80:0:0:0:204:61ff:fe9d:f156")
+    expect("127.0.0.1 0.0.0.0 255.255.255.0 version 10.2.3.4 v1.2.3.4 1.2.3.4.5 999.1.1.1", "")
+}
+
+test "keys and tokens" {
+    let key = "sk-proj-${"Ab3dEf6hIj9kLm2nOp5q"}"
+    expect("key $key end", "Token=$key")
+    let hub = "ghp_${"a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"}"
+    expect(hub, "Token=$hub")
+    expect("AKIAIOSFODNN7EXAMPLE", "Token=AKIAIOSFODNN7EXAMPLE")
+    let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.dozjgNryP4J3jVmNHl0w5N"
+    expect("Authorization: Bearer $jwt", "Token=$jwt")
+    expect("x 9f86d081884c7d659a2feaa0c55ad015 y", "Token=9f86d081884c7d659a2feaa0c55ad015")
+    expect("q7Zx2LmP9vKt4RbW8nYc3HdF", "Token=q7Zx2LmP9vKt4RbW8nYc3HdF")
+    expect("API_KEY=abc123def456", "Token=abc123def456")
+    expect("client_secret: \"zz99-yy88-xx77\"", "Token=zz99-yy88-xx77")
+}
+
+test "passwords after a label" {
+    expect("Password: hunter", "Password=hunter")
+    expect("DB_PASSWORD='p@ss word1'", "Password=p@ss word1")
+    expect("pwd=S3cr3t!; next", "Password=S3cr3t!")
+    expect("Password\nhunter2", "Password=hunter2")
+    expect("The password is Tr0ub4dor", "Password=Tr0ub4dor")
+    expect("Passphrase: correct horse battery", "Password=correct horse battery")
+    expect("PIN: 4821", "Password=4821")
+    expect("Kata sandi: rahasia9", "Password=rahasia9")
+}
+
+test "ordinary text has no match" {
+    let lines: Vec<str> = [
+        "Meeting on 2024-01-15 at 10:30:45, room 12", "Total: 1,234,567.89 USD for 12 345 678 items",
+        "Order 1234567890123 shipped", "version 1.2.3.4", "icon@2x.png", "git@github.com:org/repo.git",
+        "commit 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b", "md5: 9f86d081884c7d659a2feaa0c55ad015",
+        "123e4567-e89b-12d3-a456-426614174000", "getUserByIdAndNameFactory2Builder3", "std::vec::Vec<u8>",
+        "Password: must be at least 8 characters", "Forgot password?", "Password\nShow", "password: String",
+        "password = getPassword()", "Password: ••••••••", "Password: ********", "Reset your password",
+        "The password is required", "token: string", "Tokens used: 12000", "secret: enabled", "pinned 3 items",
+        "Screenshot 2026-12-26 at 19.12.27", "0.1 0.25 0.375 3.14159265358979", "ISBN 978-0-13-468599-1",
+        "+10 000 000 downloads", "+25% growth", "1920 x 1080 @ 60 Hz", "sk-learn and hf_model names", "10:30", "a@b",
+        "Pages 100-200-3000", "Phone support is open 24 hours", "IMG_20240115_123456789_final_Version2",
+        "http://localhost:3000/users/12345678", "MM/DD/YYYY 01-02-2024", "Straße – naïve “quotes” 日本語テキスト",
+    ]
+    for line in lines { expect(line, "") }
+}
+
+priv fn cell(text: str, x: f64, y: f64, w: f64) -> OcrBox {
+    OcrBox { rect: Rect { x, y, w, h: 20.0 }, text: text.clone() }
+}
+
+test "a value in another box, and below its label" {
+    let side = find_sensitive([cell("Password", 10.0, 10.0, 80.0), cell("hunter2", 300.0, 11.0, 70.0)])
+    assert side.len() == 1 && side[0].rect.x == 300.0
+    let below = find_sensitive([cell("Password", 10.0, 10.0, 80.0), cell("hunter2", 12.0, 40.0, 70.0), cell("Name", 10.0, 80.0, 40.0)])
+    assert below.len() == 1 && below[0].rect.y == 40.0
+    // Two pieces of one card number.
+    let card = find_sensitive([cell("4242 4242", 10.0, 10.0, 90.0), cell("4242 4242", 110.0, 10.0, 90.0)])
+    assert card.len() == 2
+    // Digits in two columns are not one number.
+    assert find_sensitive([cell("4242 4242", 10.0, 10.0, 90.0), cell("4242 4242", 400.0, 10.0, 90.0)]).is_empty()
+}
+
+test "spans give a narrow rectangle" {
+    let b = OcrBox {
+        rect: Rect { x: 0.0, y: 0.0, w: 300.0, h: 20.0 }, text: "mail a@b.io now"
+        spans: [
+            Span { start: 0, end: 4, rect: Rect { x: 0.0, y: 0.0, w: 80.0, h: 20.0 } }
+            Span { start: 5, end: 11, rect: Rect { x: 100.0, y: 0.0, w: 100.0, h: 20.0 } }
+            Span { start: 12, end: 15, rect: Rect { x: 220.0, y: 0.0, w: 60.0, h: 20.0 } }
+        ]
+    }
+    let f = find_sensitive([b])
+    assert f.len() == 1
+    assert f[0].rect == Rect { x: 98.0, y: 0.0, w: 104.0, h: 22.0 }
+}
+
+test "a private key is hidden to its end" {
+    let f = find_sensitive([
+        cell("-----BEGIN PRIVATE KEY-----", 0.0, 0.0, 200.0), cell("MIIEvQIBADANBg", 0.0, 30.0, 200.0)
+        cell("-----END PRIVATE KEY-----", 0.0, 60.0, 200.0), cell("done", 0.0, 90.0, 40.0)
+    ])
+    assert f.len() == 3
+}
+
+test "payload parsing" {
+    let r = parse_boxes("/a.png\t1.5,2,30,10,a\\tb, c\\\\n\t5,6,7,8;0:2:5:6:3:8;2:9:1:1:1:1,hi\tbad")
+    assert r.path == "/a.png" && r.boxes.len() == 2
+    assert r.boxes[0].text == "a\tb, c\\n" && r.boxes[0].rect == Rect { x: 1.5, y: 2.0, w: 30.0, h: 10.0 }
+    assert r.boxes[1].spans.len() == 1 && r.boxes[1].text == "hi"
+    let (path, text) = parse_ocr("/a.png\tone\\ntwo")
+    assert path == "/a.png" && text == "one\ntwo"
+}

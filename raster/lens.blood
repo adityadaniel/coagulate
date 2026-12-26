@@ -1,0 +1,70 @@
+namespace raster
+
+/// Draws a round magnifier: the picture around `source`, enlarged `zoom` times, in a circle at
+/// `center`. It has a white ring with a thin dark line, so it shows on light and dark pictures.
+pub fn magnify(mut img: Image, source: annotate.Point, center: annotate.Point, radius: f64, zoom: f64) {
+    let w = img.w
+    let h = img.h
+    let ring = std.f64.max(2.0, radius / 24.0)
+    lens_bytes(mut img.rgba, w, h, source, center, radius, zoom, 1.0)
+    ring_bytes(mut img.rgba, w, h, center, radius, ring, 0xFFFFFF, 1.0)
+    ring_bytes(mut img.rgba, w, h, center, radius + ring * 0.5 + 0.5, 1.0, 0x000000, 0.35)
+}
+
+/// The glass only, with no ring. `d` may be opaque or premultiplied.
+priv fn lens_bytes(mut d: [u8], w: u64, h: u64, source: annotate.Point, center: annotate.Point, radius: f64, zoom: f64, opacity: f64) {
+    let k = std.f64.clamp(zoom, 1.0, 40.0)
+    let round = annotate.Rect { x: center.x - radius, y: center.y - radius, w: radius * 2.0, h: radius * 2.0 }
+    let .Some(s) = touched(round, w, h) else { return }
+    // The lens can cover its own source, so read from a copy of the source area.
+    let need = radius / k + 2.0
+    let from = annotate.Rect { x: source.x - need, y: source.y - need, w: need * 2.0, h: need * 2.0 }
+    let .Some(c) = touched(from, w, h) else { return }
+    let cw = c.x1 - c.x0
+    let ch = c.y1 - c.y0
+    let copy = Vec.with_capacity<u8>(cw * ch * 4)
+    for y in c.y0..c.y1 { copy.push_bytes(d[(y * w + c.x0) * 4..(y * w + c.x1) * 4]) }
+    let src = copy.view_of()
+    for y in s.y0..s.y1 {
+        let dy = y.to_f64() + 0.5 - center.y
+        for x in s.x0..s.x1 {
+            let dx = x.to_f64() + 0.5 - center.x
+            let cover = std.f64.clamp(radius - std.f64.sqrt(dx * dx + dy * dy) + 0.5, 0.0, 1.0) * opacity
+            if cover <= 0.0 { continue }
+            let sx = std.f64.clamp(source.x + dx / k - 0.5 - c.x0.to_f64(), 0.0, cw.to_f64() - 1.0)
+            let sy = std.f64.clamp(source.y + dy / k - 0.5 - c.y0.to_f64(), 0.0, ch.to_f64() - 1.0)
+            let x0 = sx.to_u64()
+            let y0 = sy.to_u64()
+            let x1 = std.num.min(x0 + 1, cw - 1)
+            let y1 = std.num.min(y0 + 1, ch - 1)
+            let tx = sx - x0.to_f64()
+            let ty = sy - y0.to_f64()
+            let at = (y * w + x) * 4
+            for q in 0..4u64 {
+                let a = src[(y0 * cw + x0) * 4 + q].to_f64() * (1.0 - tx) + src[(y0 * cw + x1) * 4 + q].to_f64() * tx
+                let b = src[(y1 * cw + x0) * 4 + q].to_f64() * (1.0 - tx) + src[(y1 * cw + x1) * 4 + q].to_f64() * tx
+                let v = a * (1.0 - ty) + b * ty
+                d[at + q] = (d[at + q].to_f64() * (1.0 - cover) + v * cover + 0.5).to_u8()
+            }
+        }
+    }
+}
+
+/// Draws a circle line of width `line` over the picture.
+priv fn ring_bytes(mut d: [u8], w: u64, h: u64, center: annotate.Point, radius: f64, line: f64, rgb: u32, opacity: f64) {
+    let out = radius + line / 2.0 + 1.0
+    let .Some(s) = touched(annotate.Rect { x: center.x - out, y: center.y - out, w: out * 2.0, h: out * 2.0 }, w, h)
+    else { return }
+    let ink: [f64; 4] = [((rgb >> 16) & 255).to_f64(), ((rgb >> 8) & 255).to_f64(), (rgb & 255).to_f64(), 255.0]
+    for y in s.y0..s.y1 {
+        let dy = y.to_f64() + 0.5 - center.y
+        for x in s.x0..s.x1 {
+            let dx = x.to_f64() + 0.5 - center.x
+            let away = std.f64.abs(std.f64.sqrt(dx * dx + dy * dy) - radius)
+            let cover = std.f64.clamp(line / 2.0 - away + 0.5, 0.0, 1.0) * opacity
+            if cover <= 0.0 { continue }
+            let at = (y * w + x) * 4
+            for q in 0..4u64 { d[at + q] = (d[at + q].to_f64() * (1.0 - cover) + ink[q] * cover + 0.5).to_u8() }
+        }
+    }
+}

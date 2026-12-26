@@ -1,0 +1,21 @@
+Package {
+    name: "capture"
+    version: "0.1.0"
+    deps: [Dep { name: "native", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bs_capture_*"]
+        macos: Link {
+            c_sources: [
+                "csrc/bs_capture_geom.c"
+                "csrc/bs_capture_shot.m"
+                "csrc/bs_capture_overlay.m"
+                "csrc/bs_capture_timer.m"
+                "csrc/bs_capture_scroll.m"
+                "csrc/bs_capture_api.m"
+                "csrc/bs_capture_testkit.m"
+            ]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "CoreGraphics", "ScreenCaptureKit", "QuartzCore", "ImageIO", "Carbon", "ApplicationServices"]
+        }
+    }
+}

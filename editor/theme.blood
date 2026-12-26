@@ -1,0 +1,190 @@
+namespace editor
+
+/// The editor colors: warm greys with one dark red accent.
+priv const C_BG: u32 = 0x121213
+priv const C_PANEL: u32 = 0x1A1A1C
+priv const C_RAISED: u32 = 0x262629
+priv const C_LINE: u32 = 0x2D2D31
+priv const C_TEXT: u32 = 0xEDEAE6
+priv const C_DIM: u32 = 0xA19D98
+priv const C_ACCENT: u32 = 0x9E2A2F
+priv const C_ACCENT_HI: u32 = 0xE5666A
+priv const C_WARN: u32 = 0xE8B96A
+
+priv const TOP_H: f32 = 52.0
+priv const RAIL_W: f32 = 52.0
+priv const PANEL_W: f32 = 236.0
+priv const STATUS_H: f32 = 30.0
+priv const TIP_W: f32 = 240.0
+/// From the right side of the window to the center of the share button.
+priv const SHARE_RIGHT: f32 = 274.0
+
+priv fn rgb(c: u32) -> ui.Color { ui.Color.from_rgb(c, 1.0) }
+priv fn rgba(c: u32, a: f32) -> ui.Color { ui.Color.from_rgb(c, a) }
+priv fn fixed(pt: f32) -> ui.Sizing { ui.Sizing.Fixed { pt } }
+priv fn font(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+priv fn text_style(pt: f32, face: u8, color: u32) -> ui.Style {
+    ui.Style { font: font(pt, face), color: .Some(rgb(color)) }
+}
+
+/// Which side of its button a tooltip opens on.
+@derive(Copy, Eq) priv enum TipSide { Right, Below, BelowLeft, Above }
+
+/// A tooltip for the open stack that is `w` by `h` points. It shows after the pointer rests on it.
+priv fn tip(mut v: ui.View<Msg>, id: ui.Id, text: str, keys: str, w: f32, h: f32, side: TipSide) {
+    // The slow spring is the delay before the tooltip shows.
+    let t = v.spring("tip", if v.hover_within(id) { 1.0 } else { 0.0 }, ui.motion.DRIFT)
+    if t < 0.9 || !v.hover_within(id) { return }
+    let x: f32 = match side { .Right => w + 8.0, .Below => 0.0, .BelowLeft | .Above => w - TIP_W }
+    let y: f32 = match side { .Right => (h - 24.0) / 2.0, .Below | .BelowLeft => h + 6.0, .Above => -30.0 }
+    let justify: ui.Justify = match side { .Right | .Below => .Start, .BelowLeft | .Above => .End }
+    let lift = v.style(ui.Style { overlay: true, blocks_input: false })
+    place(mut v, "at", 0, x.to_f64(), y.to_f64(), w, h) { mut v =>
+        v.row("tip", ui.Box { w: fixed(TIP_W), h: .Hug, justify, style: lift }) { mut v =>
+            v.decorative()
+            let st = v.style(ui.Style {
+                overlay: true, blocks_input: false, bg: .Some(rgb(0x303034)), border_w: 1.0, border: .Some(rgb(0x414146))
+                radius: 6.0, pad: ui.Insets.xy(8.0, 4.0), shadow_blur: 10.0, shadow_dy: 3.0, shadow_alpha: 0.4
+            })
+            v.row("box", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+                v.text("t", text, v.style(text_style(11.5, ui.FACE_MEDIUM, C_TEXT)))
+                if !keys.is_empty() {
+                    v.text("k", keys, v.style(text_style(11.5, ui.FACE_REGULAR, C_DIM)))
+                }
+            }
+        }
+    }
+}
+
+@derive(Copy) priv struct IconLook {
+    size: f32 = 32.0
+    glyph: f32 = 15.0
+    active: bool = false
+    /// A soft mark for `active`, without the accent color.
+    soft: bool = false
+    enabled: bool = true
+    side: TipSide = .Below
+}
+
+/// A square button with a system symbol, a tooltip and a name for the screen reader.
+priv fn icon_button(mut v: ui.View<Msg>, key: str, symbol: str, name: str, keys: str, look: IconLook, move msg: Msg) {
+    let ink = if !look.enabled { rgba(C_TEXT, 0.28) } else if look.active && !look.soft { rgb(0xFFFFFF) } else { rgba(C_TEXT, 0.86) }
+    let size = look.size
+    v.stack(key, ui.Box { w: fixed(size), h: fixed(size) }) { mut v =>
+        let id = v.scope_id()
+        if look.enabled {
+            let strong = look.active && !look.soft
+            let st = v.style(ui.Style {
+                radius: 8.0, font: font(0.1, 0), color: .Some(ui.Color.clear())
+                bg: .Some(if strong { rgb(C_ACCENT) } else if look.active { rgba(C_TEXT, 0.12) } else { ui.Color.clear() })
+                hover_bg: .Some(if strong { rgb(0xAD3238) } else { rgba(C_TEXT, if look.active { 0.16 } else { 0.08 }) })
+                pressed_bg: .Some(if strong { rgb(0x8A2328) } else { rgba(C_TEXT, 0.14) })
+            })
+            v.button_box("hit", name, .Fill, .Fill, st, move msg)
+            if look.active { v.describe(ui.SELECTED, "") }
+        } else {
+            v.rect("off", ui.Box { w: .Fill, h: .Fill })
+        }
+        v.row("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.decorative()
+            v.system_symbol("glyph", symbol, look.glyph + 5.0, look.glyph, 1, .Color { color: ink })
+        }
+        tip(mut v, id, name, keys, size, size, look.side)
+    }
+}
+
+@derive(Copy, Eq) priv enum Push { Quiet, Strong }
+
+/// A button with a text label and an optional symbol.
+priv fn push_button(mut v: ui.View<Msg>, key: str, symbol: str, label: str, kind: Push, w: ui.Sizing, move msg: Msg) {
+    let strong = kind is .Strong
+    let st = v.style(ui.Style {
+        radius: 8.0, pad: ui.Insets.xy(11.0, 0.0)
+        bg: .Some(if strong { rgb(C_ACCENT) } else { rgb(C_RAISED) })
+        hover_bg: .Some(if strong { rgb(0xB0353B) } else { rgb(0x303034) })
+        pressed_bg: .Some(if strong { rgb(0x86242A) } else { rgb(0x222225) })
+    })
+    let ink: u32 = if strong { 0xFFFFFF } else { C_TEXT }
+    v.row(key, ui.Box { w, h: fixed(30.0), gap: 6.0, align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(move msg)
+        if !symbol.is_empty() {
+            v.system_symbol("glyph", symbol, 16.0, 12.5, 1, .Color { color: rgb(ink) })
+        }
+        v.text("label", label, v.style(text_style(12.5, ui.FACE_MEDIUM, ink)))
+    }
+}
+
+/// A labelled slider. `ratio` is from 0 to 1. `send` gets the new ratio.
+priv fn slider(mut v: ui.View<Msg>, key: str, label: str, value: str, ratio: f64, step: f64, send: f64 -> Msg) {
+    let w = PANEL_W - 32.0
+    let knob: f32 = 14.0
+    let r = std.num.clamp(ratio, 0.0, 1.0)
+    let at = (w - knob) * r.to_f32()
+    v.col(key, ui.Box { gap: 2.0 }) { mut v =>
+        v.row("head", ui.Box { justify: .SpaceBetween }) { mut v =>
+            v.text("label", label, v.style(text_style(12.0, ui.FACE_REGULAR, C_DIM)))
+            let vs = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(rgb(C_TEXT)) })
+            v.text("value", value, vs)
+        }
+        v.stack("track", ui.Box { w: fixed(w), h: fixed(22.0) }) { mut v =>
+            let hit = v.style(ui.Style { bg: .Some(ui.Color.clear()), font: font(0.1, 0), color: .Some(ui.Color.clear()), radius: 6.0 })
+            let up = send(std.num.min(r + step, 1.0))
+            let down = send(std.num.max(r - step, 0.0))
+            v.button_box("hit", label, .Fill, .Fill, hit, up.clone())
+            v.describe(0, value)
+            v.on_drag { ev =>
+                // The drag is one undo step. The next drag is a new one.
+                if ev.kind is .End | .Cancel { return .Some(.EndLive) }
+                let span = ev.rect.w - knob
+                if span <= 0.0 { return .None }
+                .Some(send(std.num.clamp(((ev.x - ev.rect.x - knob / 2.0) / span).to_f64(), 0.0, 1.0)))
+            }
+            v.on_key(.Left, ui.Mods {}, down.clone())
+            v.on_key(.Down, ui.Mods {}, move down)
+            v.on_key(.Right, ui.Mods {}, up.clone())
+            v.on_key(.Up, ui.Mods {}, move up)
+            v.canvas_static("art", ui.Size { w, h: 22.0 }) { mut c =>
+                let y: f32 = 11.0
+                let a = ui.canvas.Pt.new(knob / 2.0, y)
+                let b = ui.canvas.Pt.new(w - knob / 2.0, y)
+                let m = ui.canvas.Pt.new(at + knob / 2.0, y)
+                c.line(a, b, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(0x3A3A3F), caps: ui.CAP_ROUND })
+                if at > 0.5 { c.line(a, m, ui.canvas.StrokeStyle { width: 3.0, ink: rgb(0xB5383E), caps: ui.CAP_ROUND }) }
+                c.line(m, ui.canvas.Pt.new(m.x + 0.01, y), ui.canvas.StrokeStyle { width: knob, ink: rgb(C_TEXT), caps: ui.CAP_ROUND })
+            }
+        }
+    }
+}
+
+/// A row with a label and an on/off switch.
+priv fn switch_row(mut v: ui.View<Msg>, key: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.clear()) })
+    v.row(key, ui.Box { h: fixed(26.0), align: .Center, justify: .SpaceBetween, style: st }) { mut v =>
+        v.on_click(move msg)
+        v.describe_switch(on)
+        v.text("label", label, v.style(text_style(12.5, ui.FACE_REGULAR, C_TEXT)))
+        let track = v.style(ui.Style {
+            radius: 10.0, bg: .Some(rgb(if on { 0xB5383E } else { 0x3F3F45 })), transition: .Curve(ui.motion.SNAP.enter)
+        })
+        let x: f32 = v.spring("x", if on { 16.0 } else { 2.0 }, ui.motion.SNAP)
+        v.row("track", ui.Box { w: fixed(34.0), h: fixed(20.0), pad: ui.Insets { left: x, top: 2.0 }, style: track }) { mut v =>
+            let knob = v.style(ui.Style { radius: 8.0, bg: .Some(rgb(0xF6F4F1)) })
+            v.rect("knob", ui.Box { w: fixed(16.0), h: fixed(16.0), style: knob })
+        }
+    }
+}
+
+priv fn caption(mut v: ui.View<Msg>, key: str, text: str) {
+    v.text(key, text, v.style(text_style(12.0, ui.FACE_REGULAR, C_DIM)))
+}
+
+priv fn hairline(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(C_LINE)) })
+    v.rect(key, ui.Box { h: fixed(1.0), style: st })
+}
+
+priv fn upright(mut v: ui.View<Msg>, key: str) {
+    let st = v.style(ui.Style { bg: .Some(rgb(C_LINE)) })
+    v.rect(key, ui.Box { w: fixed(1.0), h: fixed(20.0), style: st })
+}

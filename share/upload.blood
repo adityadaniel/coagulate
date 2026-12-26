@@ -1,0 +1,310 @@
+namespace share
+
+/// One extra request header. The value is a secret: it does not print.
+pub struct Header { pub name: str, pub value: std.Redacted<str> }
+
+pub fn Header.new(name: str, value: str) -> Header {
+    Header { name: name.clone(), value: std.Redacted.new(value.clone()) }
+}
+
+pub enum HttpMethod {
+    /// A form POST with the file in this form field.
+    PostForm { field: str }
+    /// A POST with the file as the body.
+    Post
+    /// A PUT with the file as the body.
+    Put
+}
+
+/// Where the link to the uploaded file is.
+pub enum LinkRule {
+    /// A field of the JSON answer, such as `data.link` or `files.0.url`.
+    Json { path: str }
+    /// The `Location` header. A relative link starts at the upload URL.
+    Location
+    /// The answer is the link, as plain text.
+    Body
+    /// A fixed link. `{name}` is the file name on the server.
+    Template { text: str }
+}
+
+/// An upload to a server of the user. `{name}` in `url` becomes an unguessable file name.
+pub struct HttpUpload {
+    pub url: str
+    pub method: HttpMethod
+    pub headers: Vec<Header> = []
+    pub link: LinkRule
+    /// Lets a token go to a server that is not on this computer without encryption.
+    pub allow_plain_http: bool = false
+}
+
+/// An upload to S3-compatible storage (Amazon S3, Cloudflare R2, MinIO and others).
+pub struct S3Upload {
+    /// For example `https://s3.eu-west-1.amazonaws.com`.
+    pub endpoint: str
+    pub region_name: str
+    pub bucket: str
+    /// A folder for the files, or empty.
+    pub prefix: str = ""
+    /// `true` puts the bucket in the path. `false` puts it in the host name.
+    pub path_style: bool = true
+    pub keys: AwsKeys
+    /// The public link, with `{key}` and `{bucket}`. Empty uses the storage URL.
+    pub public_url: str = ""
+    /// A canned ACL such as `public-read`, or empty.
+    pub acl: str = ""
+    pub allow_plain_http: bool = false
+}
+
+/// Copies files to `dir` and serves them from this computer.
+pub struct LocalShare {
+    pub dir: str
+    /// 0 uses any free port, but then old links stop when the app starts again.
+    pub port: i32 = 47110
+    /// Lets other computers on the network open the links. Off: only this computer can.
+    pub lan: bool = false
+    /// Replaces `http://address:port` in links, for example when a tunnel is in front of the server.
+    pub base_url: str = ""
+}
+
+// TODO: CleanShot Cloud has no public API, so there is no config for it. Add one here if its
+// owner publishes an API.
+pub enum UploadConfig {
+    Http { config: HttpUpload }
+    S3 { config: S3Upload }
+    Local { config: LocalShare }
+}
+
+/// Uploads a file in the background. Posts `upload.progress` (path, percent), then `upload.done`
+/// (path, link) or `upload.error` (path, message). A failure before the start is raised here.
+pub fn upload(path: str, config: UploadConfig) needs { Native } fails { ShareError } {
+    check_path("upload", path)?
+    if Native.file_size(path) < 0 { fail native_error("upload") }
+    match config {
+        .Http { config: c } => upload_http(path, c)?
+        .S3 { config: c } => upload_s3(path, c)?
+        .Local { config: c } => upload_local(path, c)?
+    }
+}
+
+/// Stops the upload of this file. It then posts `upload.error`. `false` when there is none.
+pub fn cancel_upload(path: str) -> bool needs { Native } { Native.upload_cancel(path) > 0 }
+
+priv fn upload_failure(message: str) -> ShareError {
+    ShareError { op: "upload", message: message.clone() }
+}
+
+/// `scheme`, `host[:port]` and the rest of a web address.
+pub struct WebAddress { pub scheme: str, pub host: str, pub path: str }
+
+/// Splits a web address. `.None` when it is not a complete `http` or `https` address.
+pub fn parse_address(url: str) -> Option<WebAddress> {
+    let colon = url.find("://") ?? url.len()
+    if colon == url.len() { return .None }
+    let scheme = std.text.ascii_lower_str(url[0..colon].clone())
+    if scheme != "https" && scheme != "http" { return .None }
+    let start = colon + 3
+    let end = start
+    while end < url.len() && url.byte(end) != '/' && url.byte(end) != '?' && url.byte(end) != '#' { end = end + 1 }
+    let host = std.text.ascii_lower_str(url[start..end].clone())
+    if host.is_empty() || host.contains("@") { return .None }
+    for i in 0..url.len() {
+        if url.byte(i) <= 32 || url.byte(i) == 127 { return .None }
+    }
+    .Some(WebAddress { scheme, host, path: url[end..url.len()].clone() })
+}
+
+/// `true` for an address that never leaves this computer.
+pub fn is_loopback(host: str) -> bool {
+    if host == "[::1]" || host.starts_with("[::1]:") { return true }
+    let name = host.split(":")[0].clone()
+    name == "localhost" || (std.sys.Ipv4Addr.parse(name) ?? std.sys.Ipv4Addr.UNSPECIFIED).octets()[0] == 127
+}
+
+priv fn checked_address(url: str, allow_plain_http: bool) -> WebAddress fails { ShareError } {
+    let .Some(a) = parse_address(url) else { fail upload_failure("The upload address is not correct") }
+    if a.scheme == "http" && !allow_plain_http && !is_loopback(a.host) {
+        fail upload_failure("The upload address must start with https")
+    }
+    a
+}
+
+priv fn header_lines(headers: [Header]) -> str fails { ShareError } {
+    let out = ""
+    for h in headers {
+        let ok = !h.name.is_empty()
+        for i in 0..h.name.len() {
+            let b = h.name.byte(i)
+            if !(is_alnum(b) || b == '-' || b == '_') { ok = false }
+        }
+        let value = h.value.expose()
+        for i in 0..value.len() {
+            if value.byte(i) < 32 || value.byte(i) == 127 { ok = false }
+        }
+        if !ok { fail upload_failure("A request header is not correct") }
+        out.push("${h.name}: ")
+        out.push(value)
+        out.push("\n")
+    }
+    out
+}
+
+priv fn random_id() -> str needs { Native } fails { ShareError } {
+    let buf: Vec<u8> = Vec.filled(32, 0u8)
+    let n = Native.random_id(mut buf)
+    if n != 32 { fail native_error("upload") }
+    text_of(buf, n)
+}
+
+priv fn extension(path: str) -> str {
+    let name_at = path.len()
+    while name_at > 0 && path.byte(name_at - 1) != '/' { name_at = name_at - 1 }
+    let at = path.len()
+    while at > name_at && path.byte(at - 1) != '.' { at = at - 1 }
+    if at <= name_at + 1 { return "" }
+    for i in at..path.len() {
+        if !is_alnum(path.byte(i)) { return "" }
+    }
+    std.text.ascii_lower_str(path[at..path.len()].clone())
+}
+
+/// The media type of a capture file. Other files are `application/octet-stream`.
+pub fn media_type(path: str) -> str {
+    match extension(path) {
+        "png" => "image/png"
+        "jpg" | "jpeg" => "image/jpeg"
+        "gif" => "image/gif"
+        "webp" => "image/webp"
+        "heic" => "image/heic"
+        "tif" | "tiff" => "image/tiff"
+        "mp4" | "m4v" => "video/mp4"
+        "mov" => "video/quicktime"
+        "txt" => "text/plain; charset=utf-8"
+        "pdf" => "application/pdf"
+        _ => "application/octet-stream"
+    }
+}
+
+/// An unguessable file name with the extension of `path`.
+priv fn remote_name(path: str) -> str needs { Native } fails { ShareError } {
+    let id = random_id()?
+    let ext = extension(path)
+    if ext.is_empty() { id } else { "${id}.${ext}" }
+}
+
+priv fn upload_http(path: str, c: HttpUpload) needs { Native } fails { ShareError } {
+    let name = remote_name(path)?
+    let url = c.url.replace("{name}", name)
+    let _ = checked_address(url, c.allow_plain_http)?
+    let lines = header_lines(c.headers)?
+    let mime = media_type(path)
+    let method = if c.method is .Put { "PUT" } else { "POST" }
+    let field = match c.method { .PostForm { field } => field.clone(), .Post | .Put => "" }
+    if c.method is .PostForm(f) && (f.is_empty() || f.contains("\"") || f.contains("\n") || f.contains("\r")) {
+        fail upload_failure("The form field name is not correct")
+    }
+    let (kind, arg) = match c.link {
+        .Template { text } => (0i32, text.replace("{name}", name))
+        .Json { path: field_path } => (1i32, field_path.clone())
+        .Location => (2i32, "")
+        .Body => (3i32, "")
+    }
+    let _ = checked("upload", Native.upload(path, method, url, lines, field, mime, kind, arg, 60.0))?
+}
+
+/// The request of an S3 upload: the address, the signed headers and the public link.
+pub struct S3Request { pub url: str, pub headers: Vec<Header>, pub link: str }
+
+/// The object to store. `date` is `YYYYMMDDTHHMMSSZ`.
+pub struct S3Object { pub key: str, pub mime: str, pub payload_hash: str, pub date: str }
+
+/// Builds the signed PUT request for one object.
+pub fn s3_request(c: S3Upload, o: S3Object) -> S3Request fails { ShareError } {
+    if c.bucket.is_empty() || c.bucket.contains("/") { fail upload_failure("The bucket name is not correct") }
+    let base = checked_address(c.endpoint, c.allow_plain_http)?
+    let root = base.path.clone()
+    while root.ends_with("/") { root = root[0..root.len() - 1].clone() }
+    if root.contains("?") || root.contains("#") || root.contains("%") {
+        fail upload_failure("The storage address is not correct")
+    }
+    let host = if c.path_style { base.host.clone() } else { "${c.bucket}.${base.host}" }
+    let object = if c.path_style { "${root}/${c.bucket}/${o.key}" } else { "${root}/${o.key}" }
+    let headers: Vec<(str, str)> = [
+        ("content-type", o.mime.clone()), ("host", host.clone()),
+        ("x-amz-content-sha256", o.payload_hash.clone()), ("x-amz-date", o.date.clone()),
+    ]
+    if !c.acl.is_empty() { headers.push(("x-amz-acl", c.acl.clone())) }
+    if !c.keys.session_token.expose().is_empty() {
+        headers.push(("x-amz-security-token", c.keys.session_token.expose().to_owned()))
+    }
+    let auth = authorization(SigRequest {
+        method: "PUT", path: object.clone(), headers: headers.clone(), payload_hash: o.payload_hash.clone()
+        date: o.date.clone(), region_name: c.region_name.clone()
+    }, c.keys)
+    let sent = [Header.new(h.0, h.1) for h in headers if h.0 != "host"]
+    sent.push(Header.new("authorization", auth))
+    let url = "${base.scheme}://${host}${uri_encode(object, true)}"
+    let link = if c.public_url.is_empty() { url.clone() } else {
+        c.public_url.replace("{bucket}", c.bucket).replace("{key}", uri_encode(o.key, true))
+    }
+    S3Request { url, headers: sent, link }
+}
+
+priv fn upload_s3(path: str, c: S3Upload) needs { Native } fails { ShareError } {
+    let key = remote_name(path)?
+    let prefix = c.prefix.clone()
+    while prefix.starts_with("/") { prefix = prefix[1..prefix.len()].clone() }
+    while prefix.ends_with("/") { prefix = prefix[0..prefix.len() - 1].clone() }
+    if !prefix.is_empty() { key = "${prefix}/${key}" }
+
+    // The hash of a long recording takes time on the main thread; TLS protects its bytes anyway.
+    let hash = "UNSIGNED-PAYLOAD"
+    let small = Native.file_size(path) <= 64 * 1024 * 1024
+    if small || !std.text.ascii_lower_str(c.endpoint).starts_with("https") {
+        let hex: Vec<u8> = Vec.filled(64, 0u8)
+        if Native.file_sha256(path, mut hex) != 64 { fail native_error("upload") }
+        hash = text_of(hex, 64)
+    }
+    let stamp: Vec<u8> = Vec.filled(16, 0u8)
+    if Native.amz_date(mut stamp) != 16 { fail native_error("upload") }
+    let mime = media_type(path)
+    let r = s3_request(c, S3Object { key: move key, mime: mime.clone(), payload_hash: move hash, date: text_of(stamp, 16) })?
+    let lines = header_lines(r.headers)?
+    let _ = checked("upload", Native.upload(path, "PUT", r.url, lines, "", mime, 0, r.link, 60.0))?
+}
+
+priv fn upload_local(path: str, c: LocalShare) needs { Native } fails { ShareError } {
+    let _ = server_start(c.dir, c.port, c.lan)?
+    let base = c.base_url.clone()
+    while base.ends_with("/") { base = base[0..base.len() - 1].clone() }
+    if !base.is_empty() && parse_address(base).is_none() { fail upload_failure("The base address is not correct") }
+    let _ = checked("upload", Native.server_publish(path, media_type(path), base))?
+}
+
+/// Starts the local share server and returns its port. A server with other settings stops first.
+/// Call it when the app starts, so that old links continue to work.
+pub fn server_start(dir: str, port: i32, lan: bool) -> i32 needs { Native } fails { ShareError } {
+    check_path("server", dir)?
+    if !dir.starts_with("/") { fail ShareError { op: "server", message: "The share folder needs a full path" } }
+    if port < 0 || port > 65535 { fail ShareError { op: "server", message: "The port is not correct" } }
+    checked("server", Native.server_start(dir, port, if lan { 1 } else { 0 }))?
+}
+
+pub fn server_stop() needs { Native } { let _ = Native.server_stop() }
+
+/// The port of the running server, or 0.
+pub fn server_port() -> i32 needs { Native } { Native.server_port() }
+
+/// The start of the links of the running server, such as `http://127.0.0.1:47110`, or empty.
+pub fn server_base() -> str needs { Native } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Native.server_base(mut buf)
+    text_of(buf, n)
+}
+
+/// Deletes the shared copy behind a local link. `false` when it is not there.
+pub fn unshare(dir: str, link: str) -> bool needs { Native } fails { ShareError } {
+    let at = link.find("/s/") ?? link.len()
+    if at + 3 >= link.len() { return false }
+    checked("server", Native.server_remove(dir, link[at + 3..link.len()].clone()))? == 1
+}

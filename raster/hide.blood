@@ -1,0 +1,208 @@
+namespace raster
+
+// These two functions hide secrets, so they are made to lose data, not only to look soft:
+// - Each output pixel comes from averages of large blocks. The block has a minimum that grows with
+//   the height of the area, because the area is normally about one line of text.
+// - Every touched pixel is replaced. There is no soft edge that shows the original.
+// - Averages use only pixels in the area, and each block has almost the same size, so there is no
+//   thin block at the edge that is nearly the original.
+// - Levels are rounded, which removes the small differences that a dictionary attack compares.
+
+/// The smallest block that hides text in an area of this size.
+priv fn safe_block(w: u64, h: u64) -> f64 {
+    std.f64.clamp(std.num.min(w, h).to_f64() / 3.0, 8.0, 32.0)
+}
+
+/// The averages of a grid of blocks: premultiplied RGBA for each block.
+priv struct Grid { pub nx: u64, pub ny: u64, pub sum: Vec<f32> }
+
+/// The first pixel of block `i` when `n` blocks share `len` pixels.
+priv fn cut(i: u64, n: u64, len: u64) -> u64 { i * len / n }
+
+priv fn average_grid(d: [u8], w: u64, s: Span2, block: f64, premultiplied: bool) -> Grid {
+    let gw = s.x1 - s.x0
+    let gh = s.y1 - s.y0
+    let nx = std.num.max((gw.to_f64() / block).to_u64(), 1)
+    let ny = std.num.max((gh.to_f64() / block).to_u64(), 1)
+    let sum: Vec<f32> = Vec.filled(nx * ny * 4, 0.0f32)
+    let acc: Vec<u64> = Vec.filled(nx * 4, 0u64)
+    for j in 0..ny {
+        for i in 0..nx * 4 { acc[i] = 0 }
+        let y0 = cut(j, ny, gh)
+        let y1 = cut(j + 1, ny, gh)
+        for y in y0..y1 {
+            for i in 0..nx {
+                let from = ((s.y0 + y) * w + s.x0 + cut(i, nx, gw)) * 4
+                let to = ((s.y0 + y) * w + s.x0 + cut(i + 1, nx, gw)) * 4
+                let t = if premultiplied { sum_plain(d[from..to]) } else { sum_straight(d[from..to]) }
+                acc[i * 4] = acc[i * 4] + t[0].to_u64()
+                acc[i * 4 + 1] = acc[i * 4 + 1] + t[1].to_u64()
+                acc[i * 4 + 2] = acc[i * 4 + 2] + t[2].to_u64()
+                acc[i * 4 + 3] = acc[i * 4 + 3] + t[3].to_u64()
+            }
+        }
+        for i in 0..nx {
+            let area = ((y1 - y0) * (cut(i + 1, nx, gw) - cut(i, nx, gw))).to_f32()
+            for c in 0..4u64 { sum[(j * nx + i) * 4 + c] = acc[i * 4 + c].to_f32() / area }
+        }
+    }
+    Grid { nx, ny, sum }
+}
+
+priv fn sum_plain(run: [u8]) -> [u32; 4] {
+    let r: u32 = 0
+    let g: u32 = 0
+    let b: u32 = 0
+    let a: u32 = 0
+    let i: u64 = 0
+    while i + 4 <= run.len() {
+        r = r + run[i].to_u32()
+        g = g + run[i + 1].to_u32()
+        b = b + run[i + 2].to_u32()
+        a = a + run[i + 3].to_u32()
+        i = i + 4
+    }
+    [r, g, b, a]
+}
+
+priv fn sum_straight(run: [u8]) -> [u32; 4] {
+    let t: [u32; 4] = [0, 0, 0, 0]
+    let i: u64 = 0
+    while i + 4 <= run.len() {
+        let a = run[i + 3].to_u32()
+        for c in 0..3u64 { t[c] = t[c] + (run[i + c].to_u32() * a + 127) / 255 }
+        t[3] = t[3] + a
+        i = i + 4
+    }
+    t
+}
+
+/// One 1-2-1 pass in each direction. The border repeats.
+priv fn smooth(mut g: Grid) {
+    let old = g.sum.clone()
+    for y in 0..g.ny {
+        for x in 0..g.nx {
+            let l = if x > 0 { x - 1 } else { 0 }
+            let r = std.num.min(x + 1, g.nx - 1)
+            for c in 0..4u64 {
+                g.sum[(y * g.nx + x) * 4 + c] = (old[(y * g.nx + l) * 4 + c] + old[(y * g.nx + x) * 4 + c] * 2.0f32
+                    + old[(y * g.nx + r) * 4 + c]) / 4.0f32
+            }
+        }
+    }
+    old = g.sum.clone()
+    for y in 0..g.ny {
+        let u = if y > 0 { y - 1 } else { 0 }
+        let b = std.num.min(y + 1, g.ny - 1)
+        for i in 0..g.nx * 4 {
+            g.sum[y * g.nx * 4 + i] = (old[u * g.nx * 4 + i] + old[y * g.nx * 4 + i] * 2.0f32
+                + old[b * g.nx * 4 + i]) / 4.0f32
+        }
+    }
+}
+
+/// Rounds every average to a multiple of `step`, but keeps full opacity full.
+priv fn round_levels(mut g: Grid, step: f32) {
+    for i in 0..g.sum.len() {
+        if i % 4 == 3 { continue }
+        let v = std.f32.floor(g.sum[i] / step + 0.5f32) * step
+        g.sum[i] = std.f32.min(v, g.sum[i / 4 * 4 + 3])
+    }
+}
+
+priv fn put(mut d: [u8], at: u64, r: f32, g: f32, b: f32, a: f32, premultiplied: bool) {
+    let k = if premultiplied || a >= 254.99f32 || a <= 0.0f32 { 1.0f32 } else { 255.0f32 / a }
+    d[at] = (r * k + 0.5f32).to_u8()
+    d[at + 1] = (g * k + 0.5f32).to_u8()
+    d[at + 2] = (b * k + 0.5f32).to_u8()
+    d[at + 3] = (a + 0.5f32).to_u8()
+}
+
+/// Replaces an area with large flat blocks. `block` is the block size in pixels. A block that is too
+/// small to hide text is made larger.
+pub fn pixelate_rect(mut img: Image, r: annotate.Rect, block: f64) {
+    let w = img.w
+    let h = img.h
+    pixelate_bytes(mut img.rgba, w, h, r, block, false)
+}
+
+priv fn pixelate_bytes(mut d: [u8], w: u64, h: u64, r: annotate.Rect, block: f64, premultiplied: bool) {
+    let .Some(s) = touched(r, w, h) else { return }
+    let size = std.f64.max(block, safe_block(s.x1 - s.x0, s.y1 - s.y0))
+    let g = average_grid(d, w, s, size, premultiplied)
+    round_levels(mut g, 8.0f32)
+    let gw = s.x1 - s.x0
+    let gh = s.y1 - s.y0
+    for j in 0..g.ny {
+        let y0 = s.y0 + cut(j, g.ny, gh)
+        let y1 = s.y0 + cut(j + 1, g.ny, gh)
+        for i in 0..g.nx {
+            let k = (j * g.nx + i) * 4
+            for x in s.x0 + cut(i, g.nx, gw)..s.x0 + cut(i + 1, g.nx, gw) {
+                put(mut d, (y0 * w + x) * 4, g.sum[k], g.sum[k + 1], g.sum[k + 2], g.sum[k + 3], premultiplied)
+            }
+        }
+        for y in y0 + 1..y1 { d.copy_within((y * w + s.x0) * 4, (y0 * w + s.x0) * 4, gw * 4) }
+    }
+}
+
+/// Replaces an area with a strong, smooth blur. `radius` is in pixels. A radius that is too small to
+/// hide text is made larger.
+pub fn blur_rect(mut img: Image, r: annotate.Rect, radius: f64) {
+    let w = img.w
+    let h = img.h
+    blur_bytes(mut img.rgba, w, h, r, radius, false)
+}
+
+priv fn blur_bytes(mut d: [u8], w: u64, h: u64, r: annotate.Rect, radius: f64, premultiplied: bool) {
+    let .Some(s) = touched(r, w, h) else { return }
+    let gw = s.x1 - s.x0
+    let gh = s.y1 - s.y0
+    // Block averages, then a small gaussian on the blocks, then a smooth enlargement. The result looks
+    // like a gaussian blur of about `radius`, but only the block averages remain in it.
+    let block = std.f64.max(radius / 1.5, safe_block(gw, gh) * 0.75)
+    let g = average_grid(d, w, s, block, premultiplied)
+    smooth(mut g)
+    smooth(mut g)
+    round_levels(mut g, 2.0f32)
+    let xs = weights(g.nx, gw)
+    let ys = weights(g.ny, gh)
+    let row: Vec<f32> = Vec.filled(g.nx * 4, 0.0f32)
+    let wide = simd_cells(xs)
+    for y in 0..gh {
+        for i in 0..g.nx * 4 { row[i] = 0.0f32 }
+        for k in ys.first[y]..ys.first[y + 1] {
+            let f = ys.part[k]
+            let base = ys.at[k] * g.nx * 4
+            for i in 0..g.nx * 4 { row[i] = row[i] + g.sum[base + i] * f }
+        }
+        let from = ((s.y0 + y) * w + s.x0) * 4
+        spread_row(row.view_of(), wide.view_of(), mut d[from..from + gw * 4], premultiplied)
+    }
+}
+
+/// The left block, the right block and the part of the right block for one output column.
+@derive(Copy) priv struct Cell { pub a: u64, pub b: u64, pub t: f32 }
+
+priv fn simd_cells(xs: Weights) -> Vec<Cell> {
+    let out: Vec<Cell> = []
+    for x in 0..xs.first.len() - 1 {
+        let k = xs.first[x]
+        let two = xs.first[x + 1] - k == 2
+        out.push(Cell { a: xs.at[k] * 4, b: (if two { xs.at[k + 1] } else { xs.at[k] }) * 4, t: if two { xs.part[k + 1] } else { 0.0f32 } })
+    }
+    out
+}
+
+priv fn spread_row(row: [f32], cells: [Cell], mut out: [u8], premultiplied: bool) {
+    for x in 0..cells.len() {
+        let c = cells[x]
+        let u = 1.0f32 - c.t
+        put(mut out, x * 4,
+            row[c.a] * u + row[c.b] * c.t,
+            row[c.a + 1] * u + row[c.b + 1] * c.t,
+            row[c.a + 2] * u + row[c.b + 2] * c.t,
+            row[c.a + 3] * u + row[c.b + 3] * c.t,
+            premultiplied)
+    }
+}

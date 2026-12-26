@@ -1,0 +1,108 @@
+namespace editor
+
+/// Rows in one texture. A tall scroll capture uses more than one.
+priv const TILE_ROWS: u64 = 4096
+
+/// Paints the preview and sends it to the GPU, but only when it changed. Call it after each turn, in
+/// `Runner.with_window`. When it returns true, call `Runner.invalidate` for the window: the picture
+/// is new. It also reads the screen scale and measures new text.
+pub fn sync_image(mut s: State, mut window: ui.Window) -> bool needs { ui.WindowHost, raster.Native } {
+    if !s.ready() || !window.is_open() { return false }
+    let changed = false
+    if window.window_display() is .Some(d) {
+        let scale = d.scale.to_f64()
+        if scale >= 0.5 && scale != s.scale { s.scale = scale; changed = true }
+    }
+    let px = window.pixel_size()
+    if px.w > 0 && px.h > 0 {
+        s.canvas = CanvasSize {
+            w: std.num.max(px.w.to_f64() / s.scale - (RAIL_W + PANEL_W).to_f64(), 1.0)
+            h: std.num.max(px.h.to_f64() / s.scale - (TOP_H + STATUS_H).to_f64(), 1.0)
+        }
+    }
+    if s.texture.window != window.host_handle() {
+        // A new window has none of the old textures.
+        s.texture = Texture { window: window.host_handle() }
+    }
+    measure_text(mut s)
+    let f = s.frame()
+    let crop = !(s.tool is .Crop) && s.has_crop()
+    let skip = s.doc.editing_text() ?? 0
+    let reduction = reduction_for(s.viewport(s.canvas).zoom, f.w.to_u64(), 1)
+    let t = s.texture
+    if !t.stale && t.revision == s.doc.revision && t.skip == skip && t.crop == crop && t.reduction == reduction { return changed }
+    let paint = t.stale || t.revision != s.doc.revision || t.skip != skip
+    let .Some(p) = std.mem.replace(mut s.preview, .None) else { return changed }
+    if paint {
+        match try p.draw(s.doc.draw_ops_without(skip).view_of()) {
+            .Ok(_) => {}
+            .Err(e) => notify(mut s, e.message(), .Bad)
+        }
+    }
+    let ok = send(mut s, mut window, p.image, f, reduction)
+    s.preview = .Some(move p)
+    s.texture.stale = false
+    s.texture.revision = s.doc.revision
+    s.texture.skip = skip
+    s.texture.crop = crop
+    s.texture.reduction = reduction
+    if !ok { notify(mut s, "The screen cannot show this picture. You can still save it.", .Bad) }
+    true
+}
+
+/// Sends the area `f` of `img`, reduced, as one or more textures.
+priv fn send(mut s: State, mut window: ui.Window, img: raster.Image, f: annotate.Rect, reduction: u64) -> bool needs { ui.WindowHost } {
+    let full = f.w.to_u64() == img.w && reduction == 1
+    let part: Vec<u8> = []
+    let w = img.w
+    let h = f.h.to_u64()
+    if !full {
+        let (data, rw, rh) = reduce(img.rgba.view_of(), img.w, Area { x: f.x.to_u64(), y: f.y.to_u64(), w: f.w.to_u64(), h }, reduction)
+        part = move data
+        w = rw
+        h = rh
+    }
+    let start = if full { f.y.to_u64() * w * 4 } else { 0 }
+    let old = std.mem.replace(mut s.texture.tiles, [])
+    let tiles: Vec<Tile> = []
+    let ok = true
+    let top: u64 = 0
+    while top < h {
+        let rows = std.num.min(TILE_ROWS, h - top)
+        let a = start + top * w * 4
+        let b = a + rows * w * 4
+        let was = if tiles.len() < old.len() { old[tiles.len()].image } else { ui.ImageId.none() }
+        let image = if full { window.replace_image(was, img.rgba.view_of()[a..b], w, rows) } else { window.replace_image(was, part.view_of()[a..b], w, rows) }
+        if image.is_none() { ok = false }
+        tiles.push(Tile { image, top, rows })
+        top += rows
+    }
+    for i in tiles.len()..old.len() { window.release_image(old[i].image) }
+    s.texture.tiles = move tiles
+    s.texture.w = w
+    s.texture.h = h
+    ok
+}
+
+/// Frees the textures. Call it before the window closes or when the state shows in another window.
+pub fn release(mut s: State, mut window: ui.Window) needs { ui.WindowHost } {
+    if s.texture.window == window.host_handle() {
+        for t in s.texture.tiles { window.release_image(t.image) }
+    }
+    s.texture = Texture {}
+}
+
+/// Gives each text box the size of its painted text.
+priv fn measure_text(mut s: State) needs { raster.Native } {
+    if s.texture.revision == s.doc.revision && !s.texture.stale { return }
+    let sizes: Vec<(u64, f64, f64)> = []
+    for l in s.doc.layers() {
+        if l.shape is .Text { text, .. } {
+            let size = l.style.font_size
+            let pad = annotate.text_padding(size)
+            // The estimate has the exact height; only the width depends on the font.
+            sizes.push((l.id, raster.text_width(text, size), annotate.estimate_text(text, size).h - 2.0 * pad))
+        }
+    }
+    for m in sizes { let _ = s.doc.set_text_size(m.0, std.num.max(m.1, 1.0), m.2) }
+}

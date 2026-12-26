@@ -1,0 +1,126 @@
+namespace capture
+
+/// A lasso corner in pixels of the captured picture.
+@derive(Copy, Eq, Show) pub struct Point { pub x: f64, pub y: f64 }
+
+/// The payload of `capture.done`. `points` has the lasso corners; it is empty in the other modes.
+pub struct Done { pub mode: str, pub path: str, pub rect: Rect, pub points: Vec<Point> }
+
+/// The payload of `area.picked`. `rect` is in global points.
+pub struct Picked { pub purpose: str, pub rect: Rect, pub display: u32 }
+
+/// The payload of `capture.frames`: a folder with `frame-0001.png` and so on, in scroll order.
+pub struct Frames { pub folder: str, pub count: u64 }
+
+/// The payload of `capture.error`.
+pub struct Failure { pub mode: str, pub message: str }
+
+fn number(s: str) -> Option<f64> { try { .Some(std.num.parse_f64(s)?) } catch { std.Malformed { .. } => .None } }
+
+fn rect_at(f: Vec<str>, at: u64) -> Option<Rect> {
+    if f.len() < at + 4 { return .None }
+    .Some(Rect { x: number(f[at])?, y: number(f[at + 1])?, w: number(f[at + 2])?, h: number(f[at + 3])? })
+}
+
+/// Reads `x,y;x,y`. Returns `.None` for bad text.
+pub fn parse_points(text: str) -> Option<Vec<Point>> {
+    let out: Vec<Point> = []
+    if text.is_empty() { return .Some(out) }
+    for pair in text.split(";") {
+        let xy = pair.split(",")
+        if xy.len() != 2 { return .None }
+        out.push(Point { x: number(xy[0])?, y: number(xy[1])? })
+    }
+    .Some(out)
+}
+
+pub fn parse_done(payload: str) -> Option<Done> {
+    let f = payload.split("\t")
+    let rect = rect_at(f, 2)?
+    let points = if f.len() > 6 { parse_points(f[6])? } else { Vec.new<Point>() }
+    .Some(Done { mode: f[0].clone(), path: f[1].clone(), rect, points })
+}
+
+pub fn parse_picked(payload: str) -> Option<Picked> {
+    let f = payload.split("\t")
+    if f.len() < 6 { return .None }
+    let rect = rect_at(f, 1)?
+    .Some(Picked { purpose: f[0].clone(), rect, display: std.num.parse_u32(f[5]) ?? 0 })
+}
+
+pub fn parse_frames(payload: str) -> Option<Frames> {
+    let f = payload.split("\t")
+    if f.len() < 2 { return .None }
+    let count = std.num.parse_u64(f[1]) ?? 0
+    if count == 0 { return .None }
+    .Some(Frames { folder: f[0].clone(), count })
+}
+
+pub fn parse_failure(payload: str) -> Failure {
+    let f = payload.split("\t")
+    Failure { mode: f[0].clone(), message: if f.len() > 1 { f[1].clone() } else { "" } }
+}
+
+/// The path of one frame of a scrolling capture. The first frame is 1.
+pub fn frame_path(folder: str, n: u64) -> str {
+    let pad = if n < 10 { "000" } else if n < 100 { "00" } else if n < 1000 { "0" } else { "" }
+    "$folder/frame-$pad$n.png"
+}
+
+/// All frame paths of a `capture.frames` event, in scroll order.
+pub fn frame_paths(f: Frames) -> Vec<str> { [frame_path(f.folder, n) for n in 1..f.count + 1] }
+
+/// Reads the window list of the C side. A bad line is left out.
+pub fn parse_windows(text: str) -> Vec<WindowInfo> {
+    let out: Vec<WindowInfo> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 9 { continue }
+        let .Some(rect) = rect_at(f, 2) else { continue }
+        let id = std.num.parse_u32(f[0]) ?? 0
+        if id == 0 { continue }
+        out.push(WindowInfo {
+            id, rect, layer: std.num.parse_i64(f[1]) ?? 0, own: f[6] == "1", app: f[7].clone(), title: f[8].clone()
+        })
+    }
+    out
+}
+
+/// Reads the display list of the C side. A bad line is left out.
+pub fn parse_displays(text: str) -> Vec<DisplayInfo> {
+    let out: Vec<DisplayInfo> = []
+    for line in text.lines() {
+        let f = line.split("\t")
+        if f.len() < 7 { continue }
+        let .Some(rect) = rect_at(f, 1) else { continue }
+        let id = std.num.parse_u32(f[0]) ?? 0
+        if id == 0 { continue }
+        out.push(DisplayInfo { id, rect, scale: number(f[5]) ?? 1.0, name: f[6].clone() })
+    }
+    out
+}
+
+/// The display that contains a point, or the first display.
+pub fn display_at(all: Vec<DisplayInfo>, x: f64, y: f64) -> Option<u64> {
+    for i in 0..all.len() {
+        let r = all[i].rect
+        if x >= r.x && y >= r.y && x < r.x + r.w && y < r.y + r.h { return .Some(i) }
+    }
+    if all.is_empty() { .None } else { .Some(0) }
+}
+
+/// A global rectangle in points as pixels of that display's picture, top-left origin.
+pub fn to_pixels(r: Rect, d: DisplayInfo) -> Rect {
+    let x = std.f64.round((r.x - d.rect.x) * d.scale)
+    let y = std.f64.round((r.y - d.rect.y) * d.scale)
+    Rect {
+        x, y
+        w: std.f64.round((r.x + r.w - d.rect.x) * d.scale) - x
+        h: std.f64.round((r.y + r.h - d.rect.y) * d.scale) - y
+    }
+}
+
+/// The opposite of `to_pixels`.
+pub fn to_points(px: Rect, d: DisplayInfo) -> Rect {
+    Rect { x: px.x / d.scale + d.rect.x, y: px.y / d.scale + d.rect.y, w: px.w / d.scale, h: px.h / d.scale }
+}

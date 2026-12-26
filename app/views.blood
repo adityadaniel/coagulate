@@ -1,0 +1,306 @@
+namespace app
+
+/// The colors of the app: warm near-black, bone text, one red accent.
+pub struct Ink { pub bg: ui.Color, pub panel: ui.Color, pub raised: ui.Color, pub line: ui.Color, pub text: ui.Color, pub soft: ui.Color, pub red: ui.Color }
+pub fn ink() -> Ink {
+    Ink {
+        bg: ui.Color.from_rgb(0x171316, 1.0), panel: ui.Color.from_rgb(0x201A1E, 1.0), raised: ui.Color.from_rgb(0x2C2429, 1.0)
+        line: ui.Color.from_rgb(0x3A3036, 1.0), text: ui.Color.from_rgb(0xF3EBE4, 1.0), soft: ui.Color.from_rgb(0xA8999C, 1.0)
+        red: ui.Color.from_rgb(0xD8343C, 1.0)
+    }
+}
+
+fn type_style(size: f32, color: ui.Color) -> ui.Style { ui.Style { font: ui.Font { size_pt: size }, color: .Some(color) } }
+
+fn heading(mut v: ui.View<Msg>, key: str, text: str) { let st = v.style(type_style(20.0, ink().text)); v.text(key, text, st) }
+fn body(mut v: ui.View<Msg>, key: str, text: str) { let st = v.style(type_style(13.0, ink().text)); v.text(key, text, st) }
+fn hint(mut v: ui.View<Msg>, key: str, text: str) { let st = v.style(type_style(12.0, ink().soft)); v.text(key, text, st) }
+
+fn symbol_at(mut v: ui.View<Msg>, key: str, symbol: str, size: f32, color: ui.Color) {
+    let st = v.style(ui.Style { color: .Some(color) })
+    v.icon_styled(key, symbol, ui.Size { w: size, h: size }, ui.IconSpec {}, st)
+}
+
+fn page_box(mut v: ui.View<Msg>, gap: f32) -> ui.Box {
+    ui.Box { h: .Fill, gap, pad: ui.Insets { left: 24.0, top: 46.0, right: 24.0, bottom: 20.0 }, style: v.style(ui.Style { bg: .Some(ink().bg) }) }
+}
+
+fn notice(s: State, mut v: ui.View<Msg>) {
+    if s.notice.is_empty() { return }
+    let st = v.style(ui.Style { bg: .Some(ink().raised), border: .Some(ink().line), border_w: 1.0, radius: 8.0, pad: ui.Insets.xy(12.0, 8.0) })
+    v.row("notice", ui.Box { style: st, align: .Center, gap: 8.0 }) { mut v =>
+        body(mut v, "t", s.notice)
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        ui.kit.button(mut v, "ok", "Dismiss", ui.kit.ButtonStyle { kind: .Ghost, size: .Sm }, .Dark, Msg.Dismiss)
+    }
+}
+
+/// One launcher tile: a symbol, a name and the shortcut.
+fn tile(mut v: ui.View<Msg>, s: State, key: str, symbol: str, name: str, command: str) {
+    let c = ink()
+    let st = v.style(ui.Style {
+        bg: .Some(c.panel), hover_bg: .Some(c.raised), pressed_bg: .Some(c.line), border: .Some(c.line), border_w: 1.0, radius: 10.0
+        pad: ui.Insets.xy(14.0, 12.0)
+    })
+    v.col(key, ui.Box { style: st, gap: 8.0, h: .Fixed { pt: 92.0 } }) { mut v =>
+        symbol_at(mut v, "i", symbol, 22.0, c.red)
+        body(mut v, "n", name)
+        hint(mut v, "k", shell.shortcut_symbols(s.settings.shortcut_of(command)))
+        v.on_click(Msg.Run { command: command.clone() })
+    }
+}
+
+pub fn draw_launcher(s: State, mut v: ui.View<Msg>) {
+    let page = page_box(mut v, 14.0)
+    v.col("launcher", page) { mut v =>
+        heading(mut v, "h", "What do you want to capture?")
+        if !s.screen_ok {
+            ui.kit.callout(mut v, "perm", .Warn, "Screen access is off", "Turn it on in System Settings. If it is on, restart Coagulate to use it.", .Dark)
+            v.row("fix", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+                ui.kit.button(mut v, "ask", "Turn on screen access", ui.kit.ButtonStyle { kind: .Primary }, .Dark, Msg.Run { command: "access.screen" })
+                ui.kit.button(mut v, "again", "Restart Coagulate", ui.kit.ButtonStyle {}, .Dark, Msg.Run { command: "app.restart" })
+            }
+        }
+        v.row("r1", ui.Box { gap: 10.0 }) { mut v =>
+            tile(mut v, s, "area", "viewfinder", "Area", "capture.area")
+            tile(mut v, s, "window", "macwindow", "Window", "capture.window")
+            tile(mut v, s, "full", "display", "Full screen", "capture.fullscreen")
+        }
+        v.row("r2", ui.Box { gap: 10.0 }) { mut v =>
+            tile(mut v, s, "lasso", "lasso", "Freehand", "capture.lasso")
+            tile(mut v, s, "scroll", "arrow.up.and.down", "Long page", "capture.scroll")
+            tile(mut v, s, "timed", "timer", "In ${s.settings.timer_seconds} seconds", "capture.timed")
+        }
+        v.row("r3", ui.Box { gap: 10.0 }) { mut v =>
+            tile(mut v, s, "ocr", "text.viewfinder", "Copy text", "capture.ocr")
+            tile(mut v, s, "rec", if s.recording { "stop.circle" } else { "record.circle" }, if s.recording { "Stop recording" } else { "Record area" }, "record.toggle")
+            tile(mut v, s, "recfull", "rectangle.inset.filled.badge.record", "Record screen", "record.screen")
+        }
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "hist", "History", ui.kit.ButtonStyle {}, .Dark, Msg.Run { command: "open.history" })
+            ui.kit.button(mut v, "set", "Settings", ui.kit.ButtonStyle {}, .Dark, Msg.Run { command: "open.settings" })
+        }
+        notice(s, mut v)
+    }
+}
+
+fn when_text(e: shell.Entry) -> str {
+    let t = std.time.utc(std.time.Timestamp { ns: e.time_ms * 1000000 })
+    shell.date_text(t)
+}
+
+fn kind_name(k: shell.MediaKind) -> str { match k { .Image => "Image", .Video => "Video", .Gif => "GIF" } }
+
+fn small(mut v: ui.View<Msg>, key: str, label: str, act: Act, id: str) {
+    let kind = if act == .Delete { ui.kit.ButtonKind.Danger } else { ui.kit.ButtonKind.Secondary }
+    ui.kit.button(mut v, key, label, ui.kit.ButtonStyle { kind, size: .Sm }, .Dark, Msg.Do { act, id: id.clone() })
+}
+
+fn range(mut v: ui.View<Msg>, key: str, label: str, value: f32, max: f32, end: bool) {
+    let tenths = std.num.max(value * 10.0 + 0.5, 0.0).to_u64()
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        hint(mut v, "l", "$label  ${tenths / 10}.${tenths % 10} s")
+        ui.kit.slider(mut v, "v", label, value, ui.kit.SliderSpec { max, step: 0.1, width: 360.0 }, .Dark, { value => Msg.Range { end, value } })
+    }
+}
+
+fn history_row(mut v: ui.View<Msg>, s: State, e: shell.Entry) {
+    let c = ink()
+    let on = s.picked == e.id
+    let st = v.style(ui.Style { bg: .Some(if on { c.raised } else { c.panel }), hover_bg: .Some(c.raised), radius: 8.0, border: .Some(if on { c.red } else { c.line }), border_w: 1.0, pad: ui.Insets.all(10.0) })
+    v.col(e.id, ui.Box { style: st, gap: 10.0 }) { mut v =>
+        v.row("top", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            let shown = false
+            for t in s.thumbs {
+                if t.id == e.id && !shown { v.image("pic", ui.Size { w: t.w, h: t.h }, t.image); shown = true }
+            }
+            if !shown { symbol_at(mut v, "pic", if e.kind == .Image { "photo" } else { "film" }, 40.0, c.soft) }
+            v.col("info", ui.Box { gap: 4.0 }) { mut v =>
+                body(mut v, "name", std.path.file_name(e.path) ?? e.path)
+                hint(mut v, "meta", "${kind_name(e.kind)}  ${e.w} × ${e.h}  ${when_text(e)}  ${e.app}")
+                if !e.link.is_empty() { hint(mut v, "link", e.link) }
+            }
+        }
+        if on {
+            v.row("acts", ui.Box { gap: 6.0 }) { mut v =>
+                small(mut v, "open", if e.kind == .Image { "Edit" } else { "Play" }, .Open, e.id)
+                small(mut v, "copy", "Copy", .Copy, e.id)
+                if e.kind == .Image {
+                    small(mut v, "pin", "Pin", .Pin, e.id)
+                    small(mut v, "ocr", "Copy text", .ReadText, e.id)
+                }
+                if e.kind == .Video { small(mut v, "gif", "Make GIF", .Gif, e.id); small(mut v, "trim", "Save trimmed copy", .Trim, e.id) }
+                small(mut v, "up", "Upload", .Upload, e.id)
+                small(mut v, "show", "Show in Finder", .Reveal, e.id)
+                small(mut v, "forget", "Remove from list", .Forget, e.id)
+                small(mut v, "del", "Delete file", .Delete, e.id)
+            }
+        }
+        if on && e.kind == .Video {
+            let last = std.num.max(e.duration_ms.to_f32() / 1000.0, 0.1)
+            range(mut v, "from", "Start", s.trim_start, last, false)
+            range(mut v, "to", "End", if s.trim_end <= 0.0 { last } else { s.trim_end }, last, true)
+        }
+        let id = e.id.clone()
+        v.on_click(Msg.Pick { id })
+    }
+}
+
+pub fn draw_history(s: State, mut v: ui.View<Msg>) {
+    let page = page_box(mut v, 12.0)
+    v.col("history", page) { mut v =>
+        v.row("bar", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            v.field("q", "Search name, app, text in the picture, or link", s.query, ui.FieldSpec {}, { (move text: str) -> Msg => Msg.Query { text } })
+            ui.kit.segments(mut v, "kind", ["All", "Images", "Videos", "GIFs"], s.filter, 280.0, .Dark, { ix => Msg.Filter { ix } })
+        }
+        notice(s, mut v)
+        if !s.progress.is_empty() { hint(mut v, "progress", s.progress) }
+        if s.rows.is_empty() {
+            if s.total == 0 {
+                ui.kit.empty_state(mut v, "none", "viewfinder", "No captures yet", "Each capture that you take appears here.", "Capture an area", .Dark, .Some(Msg.Run { command: "capture.area" }))
+            } else {
+                ui.kit.empty_state(mut v, "nomatch", "magnifyingglass", "No match", "Try fewer words or a different type.", "Show all", .Dark, .Some(Msg.Query { text: "" }))
+            }
+        } else {
+            v.scroll("list", ui.Box { h: .Fill, gap: 8.0 }) { mut v => for e in s.rows { history_row(mut v, s, e) } }
+            hint(mut v, "count", "${s.rows.len()} of ${s.total} captures")
+        }
+    }
+}
+
+fn toggle(mut v: ui.View<Msg>, s: State, key: str, label: str, flag: Flag) {
+    ui.kit.switch(mut v, key, label, flag_of(s.settings, flag), Msg.Toggle { flag }, .Dark)
+}
+
+fn amount(mut v: ui.View<Msg>, s: State, key: str, label: str, unit: str, which: Number, min: f32, max: f32, step: f32) {
+    let now = number_of(s.settings, which)
+    v.row(key, ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        body(mut v, "l", label)
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        hint(mut v, "n", "$now $unit")
+        ui.kit.slider(mut v, "v", label, now.to_f32(), ui.kit.SliderSpec { min, max, step }, .Dark, { value => Msg.SetNumber { which, value } })
+    }
+}
+
+fn entry(mut v: ui.View<Msg>, key: str, label: str, value: str, which: Text) {
+    v.col(key, ui.Box { gap: 4.0 }) { mut v =>
+        hint(mut v, "l", label)
+        // `ui` paints a placeholder like real text, so an empty field says that it is empty.
+        v.field("f", if value.is_empty() { "$label: not set" } else { label }, value, ui.FieldSpec {}, { (move text: str) -> Msg => Msg.SetText { which, value: text } })
+    }
+}
+
+pub fn command_name(command: str) -> str {
+    match command {
+        "capture.fullscreen" => "Capture full screen", "capture.area" => "Capture area", "capture.window" => "Capture window"
+        "capture.lasso" => "Capture freehand shape", "capture.timed" => "Capture after a delay", "capture.scroll" => "Capture long page"
+        "capture.ocr" => "Copy text from screen", "record.toggle" => "Start or stop recording", "open.launcher" => "Open launcher"
+        "open.history" => "Open history", "open.settings" => "Open settings", _ => command.clone()
+    }
+}
+
+fn general_tab(s: State, mut v: ui.View<Msg>) {
+    v.row("folder", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        body(mut v, "l", "Save folder")
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        hint(mut v, "p", s.settings.save_folder)
+        ui.kit.button(mut v, "b", "Choose…", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.PickFolder)
+    }
+    entry(mut v, "naming", "File name. You can use {date} {time} {app} {mode} {n} {w} {h}", s.settings.naming, .Naming)
+    v.row("format", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+        body(mut v, "l", "Image format")
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        ui.kit.segments(mut v, "f", ["PNG", "JPG"], if s.settings.format == .Jpg { 1 } else { 0 }, 140.0, .Dark, { ix => Msg.SetFormat { ix } })
+    }
+    if s.settings.format == .Jpg { amount(mut v, s, "quality", "JPG quality", "%", .Quality, 10.0, 100.0, 1.0) }
+    amount(mut v, s, "timer", "Delay", "s", .Timer, 1.0, 30.0, 1.0)
+    amount(mut v, s, "keep", "Captures to keep in history", "", .Keep, 20.0, 1000.0, 20.0)
+    ui.kit.divider_h(mut v, "d1", .Dark)
+    toggle(mut v, s, "copy", "Copy each capture to the clipboard", .CopyAfter)
+    toggle(mut v, s, "save", "Save each capture to the folder", .SaveAfter)
+    toggle(mut v, s, "quick", "Show the quick panel after a capture", .QuickPanel)
+    toggle(mut v, s, "pinfade", "Fade pinned pictures while the pointer is away", .PinFade)
+    toggle(mut v, s, "cursor", "Include the pointer in screenshots", .Cursor)
+    toggle(mut v, s, "shadow", "Include the shadow of a window", .Shadow)
+    toggle(mut v, s, "sound", "Play a sound", .Sounds)
+    toggle(mut v, s, "dock", "Show the app in the Dock", .Dock)
+    toggle(mut v, s, "login", "Start at login", .Login)
+}
+
+fn keys_tab(s: State, mut v: ui.View<Msg>) {
+    hint(mut v, "about", "Shortcuts work in all apps. Each one needs Command, Control or Option.")
+    for b in s.settings.hotkeys {
+        v.col(b.command, ui.Box { gap: 4.0 }) { mut v =>
+            v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+                body(mut v, "n", command_name(b.command))
+                v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+                if b.shortcut.is_empty() { hint(mut v, "k", "Not set") } else { ui.kit.kbd(mut v, "k", shell.shortcut_symbols(b.shortcut), .Dark) }
+                ui.kit.button(mut v, "c", "Change", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.RecordKey { command: b.command.clone() })
+                ui.kit.button(mut v, "x", "Clear", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, .Dark, Msg.ClearKey { command: b.command.clone() })
+            }
+            for p in s.key_problems { if p.command == b.command { hint(mut v, "problem", p.message()) } }
+        }
+    }
+}
+
+fn recording_tab(s: State, mut v: ui.View<Msg>) {
+    amount(mut v, s, "fps", "Frame rate", "fps", .RecFps, 10.0, 60.0, 5.0)
+    toggle(mut v, s, "mic", "Record the microphone", .Mic)
+    toggle(mut v, s, "sys", "Record the sound of the Mac", .SystemAudio)
+    toggle(mut v, s, "cam", "Show the webcam", .Webcam)
+    if s.settings.record.webcam {
+        v.row("corner", ui.Box { gap: 12.0, align: .Center }) { mut v =>
+            body(mut v, "l", "Webcam corner")
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.segments(mut v, "f", ["Top left", "Top right", "Bottom left", "Bottom right"], s.settings.record.webcam_corner, 380.0, .Dark, { ix => Msg.SetCorner { ix } })
+        }
+        toggle(mut v, s, "round", "Round webcam picture", .CamRound)
+    }
+    toggle(mut v, s, "cur", "Show the pointer", .RecCursor)
+    toggle(mut v, s, "halo", "Highlight the pointer", .Halo)
+    toggle(mut v, s, "clicks", "Show mouse clicks", .Clicks)
+    toggle(mut v, s, "keys", "Show key shortcuts", .Keys)
+    ui.kit.divider_h(mut v, "d", .Dark)
+    amount(mut v, s, "gfps", "GIF frame rate", "fps", .GifFps, 5.0, 30.0, 1.0)
+    amount(mut v, s, "gw", "GIF width", "px", .GifWidth, 320.0, 1920.0, 80.0)
+    toggle(mut v, s, "loop", "Repeat GIFs without end", .GifLoop)
+}
+
+fn sharing_tab(s: State, mut v: ui.View<Msg>) {
+    let up = s.settings.upload
+    toggle(mut v, s, "on", "Allow uploads", .UploadOn)
+    let ix: u64 = if up.service == "s3" { 2 } else { if up.service == "http" { 1 } else { 0 } }
+    ui.kit.segments(mut v, "service", ["This Mac", "Web address", "S3 storage"], ix, 360.0, .Dark, { ix => Msg.SetService { ix } })
+    if ix == 0 { hint(mut v, "local", "Links work on this Mac while Coagulate runs.") }
+    if ix > 0 { entry(mut v, "endpoint", if ix == 1 { "Upload address" } else { "S3 endpoint" }, up.endpoint, .Endpoint) }
+    if ix == 2 {
+        entry(mut v, "bucket", "Bucket", up.bucket, .Bucket)
+        entry(mut v, "zone", "Region", up.s3_region, .Zone)
+        entry(mut v, "prefix", "Folder in the bucket", up.path_prefix, .Prefix)
+        entry(mut v, "keyid", "Access key ID", up.access_key_id, .KeyId)
+        entry(mut v, "public", "Public address of the bucket", up.public_url, .PublicUrl)
+    }
+    if ix > 0 {
+        entry(mut v, "secret", if s.has_secret { "Secret (one is saved in the Keychain)" } else { "Secret or token" }, s.secret, .Secret)
+        // TODO: `ui` 0.0.23 has no password field, so the typed text is visible.
+        hint(mut v, "seen", "The text is visible while you type. It goes only to the Keychain.")
+        ui.kit.button(mut v, "keep", "Save secret in Keychain", ui.kit.ButtonStyle { size: .Sm, disabled: s.secret.is_empty() }, .Dark, Msg.SaveSecret)
+    }
+    toggle(mut v, s, "copylink", "Copy the link after an upload", .CopyLink)
+}
+
+pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
+    let page = page_box(mut v, 14.0)
+    v.col("settings", page) { mut v =>
+        ui.kit.tabs(mut v, "tabs", ["General", "Shortcuts", "Recording", "Sharing"], s.tab, .Underline, .Dark, { ix => Msg.Tab { ix } })
+        notice(s, mut v)
+        v.scroll("page", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+            match s.tab {
+                1 => keys_tab(s, mut v)
+                2 => recording_tab(s, mut v)
+                3 => sharing_tab(s, mut v)
+                _ => general_tab(s, mut v)
+            }
+        }
+    }
+}

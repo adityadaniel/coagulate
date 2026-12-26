@@ -1,0 +1,305 @@
+namespace editor
+
+pub enum Msg {
+    Pick(annotate.Tool)
+    Color(u32)
+    Hex(ui.FieldChange)
+    HexDone
+    Width(f64)
+    Opacity(f64)
+    FontSize(f64)
+    EndLive
+    TextBg(bool)
+    Fill(bool)
+    Emoji(str)
+    Undo
+    Redo
+    Delete
+    Duplicate
+    SelectAll
+    Order(Order)
+    Nudge { dx: f64, dy: f64 }
+    ToggleMarks
+    Press { at: Spot, clicks: u32, mods: annotate.Mods, size: CanvasSize, key: ui.Id }
+    DragTo { at: Spot, mods: annotate.Mods, size: CanvasSize }
+    Release { at: Spot, mods: annotate.Mods, size: CanvasSize, key: ui.Id }
+    PointerLost
+    Hover { at: Spot, size: CanvasSize }
+    Wheel { at: Spot, dx: f64, dy: f64, zoom: bool, size: CanvasSize }
+    Space(bool)
+    /// Space in the window. `canvas` gets the focus, so that it also gets the release of the key.
+    SpaceDown { canvas: ui.Id }
+    Zoom { factor: f64, size: CanvasSize }
+    ZoomTo { zoom: f64, size: CanvasSize }
+    Fit
+    Typed(ui.FieldChange)
+    TypedLine
+    TypedDone
+    CropApply
+    CropClear
+    Escape
+    DragHint
+    DragOut { dx: f64, dy: f64 }
+    DragDone
+    Ask(Ask)
+    /// The host can send this to show a message.
+    Note { text: str, tone: Tone }
+    NoteOff(u64)
+}
+
+/// A single-line field cannot hold a line break, so this mark shows one.
+priv const BREAK_MARK: str = "↵"
+/// The reach of the pointer in view points.
+priv const REACH: f64 = 7.0
+
+pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
+    let quiet = msg is .Hex(_) | .NoteOff(_) | .Hover { .. }
+    if msg is .Press { .. } | .Pick(_) | .Undo | .Redo { s.note = .None }
+    let before = s.frame()
+    match move msg {
+        .Pick(tool) => pick(mut s, tool)
+        .Color(rgb) => { let _ = s.doc.restyle(.Color { rgb }); refocus(s, mut cmds) }
+        .Hex(change) => {
+            let _ = s.hex.apply_change(change)
+            // Wait for all six digits, so that a part of a color does not flash.
+            if parse_hex(s.hex.value) is .Some(rgb) && s.hex.value.trim().len() >= 6 { let _ = s.doc.restyle_live(.Color { rgb }) }
+        }
+        .HexDone => {
+            if parse_hex(s.hex.value) is .Some(rgb) { let _ = s.doc.restyle(.Color { rgb }) }
+            s.doc.end_live()
+            let now = s.shown_style().color
+            s.hex.set(hex_text(now))
+        }
+        .Width(px) => { let _ = s.doc.restyle_live(.Width { px }) }
+        .Opacity(value) => { let _ = s.doc.restyle_live(.Opacity { value }) }
+        .FontSize(px) => { let _ = s.doc.restyle_live(.FontSize { px }) }
+        .EndLive => { s.doc.end_live(); refocus(s, mut cmds) }
+        .TextBg(on) => { let _ = s.doc.restyle(.TextBg { on }); refocus(s, mut cmds) }
+        .Fill(on) => { let _ = s.doc.restyle(.Fill { on }) }
+        .Emoji(text) => { let _ = s.doc.set_emoji(text) }
+        .Undo => { let _ = s.doc.undo() }
+        .Redo => { let _ = s.doc.redo() }
+        .Delete => { let _ = s.doc.delete_selection() }
+        .Duplicate => { let _ = s.doc.duplicate_selection() }
+        .SelectAll => {
+            if s.tool is .Crop { leave_crop(mut s) }
+            s.tool = .Select
+            let _ = s.doc.select_all()
+        }
+        .Order(o) => {
+            let _ = match o {
+                .Front => s.doc.bring_to_front()
+                .Forward => s.doc.bring_forward()
+                .Backward => s.doc.send_backward()
+                .Back => s.doc.send_to_back()
+            }
+        }
+        .Nudge { dx, dy } => { let _ = s.doc.move_selection(dx, dy) }
+        .ToggleMarks => {
+            let hide = !s.doc.all_hidden()
+            let _ = s.doc.set_all_hidden(hide)
+            // The warning on the canvas replaces this message.
+            if hide && !s.is_exposed() { notify(mut s, "Annotations are hidden, also in the exported picture", .Good) }
+        }
+        .Press { at, clicks, mods, size, key } => press(mut s, at, clicks, mods, size, key, mut cmds)
+        .DragTo { at, mods, size } => {
+            s.canvas = size
+            if s.grab is .Some(from) {
+                let f = s.frame()
+                s.camera = pan_by(s.viewport(size), at.x - from.x, at.y - from.y, f.w, f.h, size)
+                s.grab = .Some(at)
+            } else if s.doc.is_dragging() { s.doc.drag(s.pixel_at(at, size), mods) }
+        }
+        .Release { at, mods, size, key } => {
+            if s.grab.is_some() { s.grab = .None }
+            else if s.doc.is_dragging() || s.doc.editing_text().is_some() {
+                let p = s.pixel_at(at, size)
+                // Snap to the control in the middle of the drawn area.
+                if s.pressed is .Some(from) { find_controls(mut s, annotate.Point { x: (from.x + p.x) / 2.0, y: (from.y + p.y) / 2.0 }) }
+                s.pressed = .None
+                s.hover = .None
+                let r = s.doc.end(p, mods)
+                if r is .EditText { id } { start_typing(mut s, id, key, mut cmds) }
+            }
+        }
+        .PointerLost => { s.grab = .None; s.pressed = .None; s.doc.cancel() }
+        .Hover { at, size } => {
+            s.canvas = size
+            if s.tool is .Highlight { find_controls(mut s, s.pixel_at(at, size)) } else { s.hover = .None }
+        }
+        .Wheel { at, dx, dy, zoom, size } => {
+            s.canvas = size
+            let f = s.frame()
+            let p = s.viewport(size)
+            s.camera = if zoom { zoom_at(p, std.f64.exp(0.0 - std.num.clamp(dy, -80.0, 80.0) * 0.008), at.x, at.y, f.w, f.h, size, s.scale) }
+                else { pan_by(p, 0.0 - dx, 0.0 - dy, f.w, f.h, size) }
+        }
+        .Space(on) => { s.space = on }
+        .SpaceDown { canvas } => { s.space = true; cmds.focus(canvas) }
+        .Zoom { factor, size } => {
+            s.canvas = size
+            let f = s.frame()
+            s.camera = zoom_at(s.viewport(size), factor, size.w / 2.0, size.h / 2.0, f.w, f.h, size, s.scale)
+        }
+        .ZoomTo { zoom, size } => {
+            s.canvas = size
+            let f = s.frame()
+            let p = s.viewport(size)
+            s.camera = zoom_at(p, zoom / p.zoom, size.w / 2.0, size.h / 2.0, f.w, f.h, size, s.scale)
+        }
+        .Fit => { s.camera = .Fit }
+        .Typed(change) => {
+            if s.typing is .Some(_) {
+                edit_typing(mut s) { mut f => { let _ = f.apply_change(change) } }
+            }
+        }
+        .TypedLine => edit_typing(mut s) { mut f => { let _ = f.commit(BREAK_MARK, 0) } }
+        .TypedDone => { let _ = s.doc.finish_text_edit() }
+        .CropApply => {
+            if s.tool is .Crop {
+                let done = s.has_crop()
+                leave_crop(mut s)
+                if done { let f = s.frame(); notify(mut s, "Cropped to ${whole(f.w)} × ${whole(f.h)} px", .Good) }
+            }
+        }
+        .CropClear => { let _ = s.doc.set_crop(.None) }
+        .Escape => escape(mut s)
+        .DragHint => notify(mut s, "Drag this button to another app", .Good)
+        .DragOut { dx, dy } => {
+            if !s.drag_sent && dx * dx + dy * dy > 16.0 {
+                s.drag_sent = true
+                settle(mut s)
+                s.requests.push(.Drag)
+            }
+        }
+        .DragDone => { s.drag_sent = false }
+        .Ask(what) => ask(mut s, what)
+        .Note { text, tone } => notify(mut s, text, tone)
+        .NoteOff(id) => { if s.note is .Some(n) { if n.id == id { s.note = .None } } }
+    }
+    s.follow_typing()
+    // A different crop shows a different picture: show all of it.
+    if s.frame() != before { s.camera = .Fit }
+    if !quiet { s.sync_hex() }
+    if s.note is .Some(n) {
+        if s.note_timed != n.id {
+            s.note_timed = n.id
+            cmds.after(std.time.millis(if n.tone is .Bad { 7000 } else { 3200 }), .NoteOff(n.id))
+        }
+    }
+}
+
+/// Ends a gesture and a text edit, so that the picture is complete.
+priv fn settle(mut s: State) {
+    s.doc.cancel()
+    let _ = s.doc.finish_text_edit()
+    s.typing = .None
+}
+
+priv fn pick(mut s: State, tool: annotate.Tool) {
+    settle(mut s)
+    if s.tool is .Crop && !(tool is .Crop) { leave_crop(mut s) }
+    if tool is .Crop && !(s.tool is .Crop) { s.crop_before = s.doc.crop() }
+    if !(tool is .Select) { s.doc.clear_selection() }
+    s.hover = .None
+    s.tool = tool
+}
+
+priv fn leave_crop(mut s: State) {
+    s.doc.cancel()
+    s.crop_before = .None
+    s.tool = .Select
+}
+
+priv fn escape(mut s: State) {
+    if s.typing.is_some() { let _ = s.doc.finish_text_edit(); return }
+    if s.doc.is_dragging() { s.doc.cancel(); return }
+    if s.tool is .Crop {
+        let old = s.crop_before
+        let _ = s.doc.set_crop(old)
+        leave_crop(mut s)
+        return
+    }
+    if s.selected_count() > 0 { s.doc.clear_selection() } else { s.tool = .Select }
+}
+
+priv fn press(mut s: State, at: Spot, clicks: u32, mods: annotate.Mods, size: CanvasSize, key: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    if !s.ready() { return }
+    s.canvas = size
+    s.hover = .None
+    if s.space { s.grab = .Some(at); return }
+    let p = s.pixel_at(at, size)
+    let reach = REACH / s.viewport(size).k
+    if s.tool is .Select && clicks == 2 {
+        if s.doc.hit_test(p, reach) is .Some(id) {
+            if s.doc.start_text_edit(id) { start_typing(mut s, id, key, mut cmds); return }
+        }
+    }
+    // The handles of a new mark work without a change of tool.
+    let on_handle = !(s.tool is .Select | .Crop) && s.doc.handle_at(p, reach).is_some()
+    s.pressed = if s.tool is .Highlight && !on_handle && !mods.alt { .Some(p) } else { .None }
+    s.doc.begin(if on_handle { .Select } else { s.tool }, p, mods, reach)
+}
+
+/// Finds the controls in the picture around `p`, for the highlighter to snap to.
+priv fn find_controls(mut s: State, p: annotate.Point) {
+    let rects: Vec<annotate.Rect> = if s.preview is .Some(v) { raster.detect_rects(v.source(), p) } else { [] }
+    s.doc.set_detected(rects.view_of())
+    s.hover = .Some(p)
+}
+
+/// The id of the text field that `stage` shows. `key` is the id of the stage.
+priv fn typing_id(stage: ui.Id) -> ui.Id { stage.child("typing").child("field") }
+
+priv fn start_typing(mut s: State, id: u64, key: ui.Id, mut cmds: ui.Cmds<Msg>) {
+    let .Some(l) = s.doc.layer(id) else { return }
+    let .Text { text, .. } = l.shape else { return }
+    let field = ui.TextField {}
+    field.set(text.replace("\n", BREAK_MARK))
+    s.typing = .Some(Typing { id, field: move field })
+    s.typing_key = key
+    cmds.focus(key)
+}
+
+/// Gives the focus back to the text on the canvas after a click on a control.
+priv fn refocus(s: State, mut cmds: ui.Cmds<Msg>) { if s.typing.is_some() { cmds.focus(s.typing_key) } }
+
+priv fn edit_typing(mut s: State, change: (mut ui.TextField) -> ()) {
+    let .Some(t) = std.mem.replace(mut s.typing, .None) else { return }
+    change(mut t.field)
+    let _ = s.doc.set_text(t.id, t.field.value.replace(BREAK_MARK, "\n"))
+    s.typing = .Some(move t)
+}
+
+priv fn ask(mut s: State, what: Ask) {
+    if what is .Close { s.requests.push(.Close); return }
+    if !s.ready() { return }
+    settle(mut s)
+    s.requests.push(match what {
+        .Copy => .Copy
+        .Save => .Save { source: s.path.clone() }
+        .SaveAs => .SaveAs { name: stem(s.name) }
+        .Share => .Share { x: s.canvas.w + (RAIL_W + PANEL_W - SHARE_RIGHT).to_f64(), y: (TOP_H - 8.0).to_f64() }
+        .Pin => .Pin
+        .Upload => .Upload
+        .Ocr => .Ocr { source: s.path.clone() }
+        .HideSensitive => .HideSensitive { source: s.path.clone() }
+        .Close => .Close
+    })
+}
+
+priv fn stem(name: str) -> str {
+    let end = name.len()
+    for i in 1..name.len() { if name.byte(i) == '.' { end = i } }
+    name[0..end].clone()
+}
+
+// The sliders move fast at small values and slow at large values.
+priv const MAX_WIDTH: f64 = 60.0
+priv const MIN_FONT: f64 = 10.0
+priv const MAX_FONT: f64 = 240.0
+
+priv fn width_ratio(w: f64) -> f64 { std.f64.sqrt(std.num.clamp((w - 1.0) / (MAX_WIDTH - 1.0), 0.0, 1.0)) }
+priv fn width_from(r: f64) -> f64 { std.f64.round(1.0 + r * r * (MAX_WIDTH - 1.0)) }
+priv fn font_ratio(f: f64) -> f64 { std.f64.sqrt(std.num.clamp((f - MIN_FONT) / (MAX_FONT - MIN_FONT), 0.0, 1.0)) }
+priv fn font_from(r: f64) -> f64 { std.f64.round(MIN_FONT + r * r * (MAX_FONT - MIN_FONT)) }

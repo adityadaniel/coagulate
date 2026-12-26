@@ -1,0 +1,756 @@
+namespace share
+
+@derive(Copy, Eq, Show)
+pub enum SensitiveKind { Card, Iban, Ssn, Email, Token, IpAddress, Phone, Password }
+
+/// Sensitive text in the bytes `start..end` of a string.
+@derive(Copy, Eq, Show) pub struct Match { pub kind: SensitiveKind, pub start: u64, pub end: u64 }
+
+/// A part of an image to hide.
+@derive(Copy, Eq, Show) pub struct Finding { pub kind: SensitiveKind, pub rect: Rect }
+
+/// Finds the parts of an image to hide. Boxes with spans (`ocr_detail`) give narrow rectangles;
+/// a box without spans is hidden completely.
+pub fn find_sensitive(boxes: [OcrBox]) -> Vec<Finding> {
+    let out: Vec<Finding> = []
+    let in_key = false
+    for row in rows_of(boxes) {
+        // A PEM private key covers many lines.
+        let begins = row.text.contains("BEGIN") && row.text.contains("PRIVATE KEY")
+        if begins || in_key {
+            for p in row.parts { out.push(Finding { kind: .Token, rect: boxes[p.index].rect }) }
+            in_key = !row.text.contains("-END") && !row.text.contains("END ")
+            continue
+        }
+        for m in scan_text(row.text) {
+            for p in row.parts {
+                if m.end <= p.start || m.start >= p.end { continue }
+                let from = std.num.max(m.start, p.start) - p.start
+                let to = std.num.min(m.end, p.end) - p.start
+                out.push(Finding { kind: m.kind, rect: part_rect(boxes[p.index], from, to) })
+            }
+        }
+    }
+    add_values_below(boxes, mut out)
+    out
+}
+
+// A form often has the label above its value.
+priv fn add_values_below(boxes: [OcrBox], mut out: Vec<Finding>) {
+    for label in boxes {
+        if !is_password_label(label.text) { continue }
+        let h = label.rect.h
+        let best: Option<u64> = .None
+        for i in 0..boxes.len() {
+            let r = boxes[i].rect
+            let gap = r.y - (label.rect.y + h)
+            if gap < 0.0 - h * 0.3 || gap > h * 2.5 || std.f64.abs(r.x - label.rect.x) > h * 2.5 { continue }
+            if best is .Some(b) && boxes[b].rect.y <= r.y { continue }
+            best = .Some(i)
+        }
+        let .Some(i) = best else { continue }
+        let t = boxes[i].text
+        if t.len() >= 4 && !t.contains(" ") && has_code_look(t) && !is_masked(t) {
+            out.push(Finding { kind: .Password, rect: part_rect(boxes[i], 0, t.len()) })
+        }
+    }
+}
+
+@derive(Copy) struct Part { index: u64, start: u64, end: u64 }
+struct Row { text: str, parts: Vec<Part>, last: Rect }
+
+// Vision splits a line at wide gaps. This puts the pieces of a line together: a small gap becomes
+// a space, and a wide gap becomes a line feed, which no number can cross.
+priv fn rows_of(boxes: [OcrBox]) -> Vec<Row> {
+    let order = [i for i in 0..boxes.len()]
+    order.sort_by { (a: u64, b: u64) -> Ordering => compare(boxes[a].rect.x, boxes[b].rect.x) }
+    let rows: Vec<Row> = []
+    for i in order {
+        let r = boxes[i].rect
+        let found = rows.len()
+        for k in 0..rows.len() {
+            if same_line(rows[k].last, r) {
+                found = k
+                break
+            }
+        }
+        if found == rows.len() {
+            let text = boxes[i].text.clone()
+            let end = text.len()
+            rows.push(Row { text, parts: [Part { index: i, start: 0, end }], last: r })
+            continue
+        }
+        let gap = r.x - (rows[found].last.x + rows[found].last.w)
+        rows[found].text.push(if gap <= r.h * 1.5 { " " } else { "\n" })
+        let start = rows[found].text.len()
+        rows[found].text.push(boxes[i].text)
+        rows[found].parts.push(Part { index: i, start, end: start + boxes[i].text.len() })
+        rows[found].last = r
+    }
+    rows.sort_by { (a: Row, b: Row) -> Ordering => compare(a.last.y, b.last.y) }
+    rows
+}
+
+priv fn compare(a: f64, b: f64) -> Ordering { if a < b { .Less } else if a > b { .Greater } else { .Equal } }
+
+priv fn same_line(a: Rect, b: Rect) -> bool {
+    let top = std.f64.max(a.y, b.y)
+    let bottom = std.f64.min(a.y + a.h, b.y + b.h)
+    let small = std.f64.min(a.h, b.h)
+    small > 0.0 && bottom - top >= small * 0.6 && std.f64.max(a.h, b.h) <= small * 2.0
+}
+
+priv fn part_rect(b: OcrBox, start: u64, end: u64) -> Rect {
+    let x0 = std.f64.MAX
+    let y0 = std.f64.MAX
+    let x1 = 0.0 - std.f64.MAX
+    let y1 = 0.0 - std.f64.MAX
+    for s in b.spans {
+        if s.end <= start || s.start >= end { continue }
+        x0 = std.f64.min(x0, s.rect.x)
+        y0 = std.f64.min(y0, s.rect.y)
+        x1 = std.f64.max(x1, s.rect.x + s.rect.w)
+        y1 = std.f64.max(y1, s.rect.y + s.rect.h)
+    }
+    if x1 <= x0 || y1 <= y0 { return b.rect }
+    // A small margin hides the edges of the letters too.
+    let pad = (y1 - y0) * 0.1
+    let x = std.f64.max(x0 - pad, 0.0)
+    let y = std.f64.max(y0 - pad, 0.0)
+    Rect { x, y, w: x1 + pad - x, h: y1 + pad - y }
+}
+
+/// Finds sensitive text in one line. A line feed in `s` marks a wide gap.
+pub fn scan_text(s: str) -> Vec<Match> {
+    let out: Vec<Match> = []
+    let low = std.text.ascii_lower_str(s)
+    scan_numbers(s, low, mut out)
+    scan_iban(s, mut out)
+    scan_email(s, low, mut out)
+    scan_tokens(s, low, mut out)
+    scan_labels(s, low, mut out)
+    out
+}
+
+priv fn add(mut out: Vec<Match>, kind: SensitiveKind, start: u64, end: u64) {
+    for m in out {
+        if m.start <= start && end <= m.end { return }
+    }
+    out.push(Match { kind, start, end })
+}
+
+// The byte at `i`, or 0 outside the text.
+priv fn at(s: str, i: u64) -> u8 { if i < s.len() { s.byte(i) } else { 0 } }
+priv fn before(s: str, i: u64) -> u8 { if i == 0 { 0 } else { at(s, i - 1) } }
+
+priv fn is_digit(b: u8) -> bool { b >= '0' && b <= '9' }
+priv fn is_upper(b: u8) -> bool { b >= 'A' && b <= 'Z' }
+priv fn is_lower(b: u8) -> bool { b >= 'a' && b <= 'z' }
+priv fn is_alpha(b: u8) -> bool { is_upper(b) || is_lower(b) }
+priv fn is_alnum(b: u8) -> bool { is_digit(b) || is_alpha(b) }
+priv fn is_hex(b: u8) -> bool { is_digit(b) || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F') }
+
+// Numbers
+
+/// Digit groups from `start` with the same one-byte separator between them.
+struct Groups { sep: u8, spans: Vec<(u64, u64)> }
+
+priv fn digit_run(s: str, start: u64) -> u64 {
+    let i = start
+    while is_digit(at(s, i)) { i = i + 1 }
+    i
+}
+
+priv fn groups_at(s: str, start: u64) -> Groups {
+    let spans: Vec<(u64, u64)> = []
+    let sep: u8 = 0
+    let i = start
+    while is_digit(at(s, i)) {
+        let end = digit_run(s, i)
+        spans.push((i, end))
+        let b = at(s, end)
+        if (b != ' ' && b != '-' && b != '.') || !is_digit(at(s, end + 1)) { break }
+        if sep != 0 && b != sep { break }
+        sep = b
+        i = end + 1
+    }
+    Groups { sep, spans }
+}
+
+priv fn has_shape(g: Groups, shape: [u64]) -> bool {
+    if g.spans.len() < shape.len() { return false }
+    for i in 0..shape.len() {
+        if g.spans[i].1 - g.spans[i].0 != shape[i] { return false }
+    }
+    true
+}
+
+priv fn scan_numbers(s: str, low: str, mut out: Vec<Match>) {
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        let p = before(s, i)
+        if b == '+' && is_digit(at(s, i + 1)) && !is_alnum(p) {
+            let end = international_end(s, i)
+            if end > i {
+                add(mut out, .Phone, i, end)
+                i = end
+                continue
+            }
+        }
+        if b == '(' && !is_alnum(p) {
+            let end = paren_phone_end(s, i)
+            if end > i { add(mut out, .Phone, i, end) }
+        }
+        if is_digit(b) && !is_alnum(p) && p != '.' && p != '_' {
+            let g = groups_at(s, i)
+            if number_kind(s, low, g) is .Some(m) { add(mut out, m.kind, m.start, m.end) }
+            i = digit_run(s, i)
+            continue
+        }
+        if (is_hex(b) || b == ':') && !is_alnum(p) && p != ':' {
+            let end = i
+            while is_hex(at(s, end)) || at(s, end) == ':' { end = end + 1 }
+            if !is_alnum(at(s, end)) && is_ipv6(s[i..end].clone()) { add(mut out, .IpAddress, i, end) }
+        }
+        i = i + 1
+    }
+    // An IPv6 address can start with a digit too.
+    for k in 0..s.len() {
+        if !is_digit(s.byte(k)) || is_alnum(before(s, k)) || before(s, k) == ':' { continue }
+        let end = k
+        while is_hex(at(s, end)) || at(s, end) == ':' { end = end + 1 }
+        if !is_alnum(at(s, end)) && is_ipv6(s[k..end].clone()) { add(mut out, .IpAddress, k, end) }
+    }
+}
+
+priv fn number_kind(s: str, low: str, g: Groups) -> Option<Match> {
+    let start = g.spans[0].0
+    let first_end = g.spans[0].1
+    let digits = first_end - start
+    if g.sep != '.' {
+        let n: u64 = 0
+        if digits >= 13 && digits <= 19 { n = 1 }
+        else if has_shape(g, [4, 4, 4, 4, 3]) && is_card(s, start, g.spans[4].1) { n = 5 }
+        else if has_shape(g, [4, 4, 4, 4]) { n = 4 }
+        else if has_shape(g, [4, 6, 5]) || has_shape(g, [4, 6, 4]) { n = 3 }
+        if n > 0 {
+            let end = g.spans[n - 1].1
+            if !is_alnum(at(s, end)) && is_card(s, start, end) { return .Some(Match { kind: .Card, start, end }) }
+        }
+    }
+    let count = g.spans.len()
+    let end = g.spans[count - 1].1
+    let next = at(s, end)
+    let clean_end = !is_alnum(next) && !(next == '-' && is_digit(at(s, end + 1))) && next != '_'
+    if g.sep == '.' && count == 4 && clean_end && !(next == '.' && is_digit(at(s, end + 1))) {
+        if is_ipv4(s, low, g) { return .Some(Match { kind: .IpAddress, start, end }) }
+        return .None
+    }
+    if !clean_end || before(s, start) == '-' || before(s, start) == '/' || next == '/' { return .None }
+    if count == 3 && has_shape(g, [3, 2, 4]) && is_ssn(s, start, g)
+        && (g.sep == '-' || (g.sep == ' ' && (low[0..start].contains("ssn") || low[0..start].contains("social sec")))) {
+        return .Some(Match { kind: .Ssn, start, end })
+    }
+    if is_local_phone(s, g) { return .Some(Match { kind: .Phone, start, end }) }
+    .None
+}
+
+priv fn is_ssn(s: str, start: u64, g: Groups) -> bool {
+    let area = s[start..start + 3]
+    let serial = g.spans[2].0
+    area != "000" && area != "666" && s.byte(start) != '9'
+        && s[g.spans[1].0..g.spans[1].1] != "00" && s[serial..serial + 4] != "0000"
+}
+
+// `212-555-0147`, `1-212-555-0147`, `212.555.0147`, `0812-3456-7890`, `020 7946 0958`.
+priv fn is_local_phone(s: str, g: Groups) -> bool {
+    let skip: u64 = if has_shape(g, [1, 3, 3, 4]) && s.byte(g.spans[0].0) == '1' { 1 } else { 0 }
+    let count = g.spans.len()
+    if count == skip + 3 && (skip == 1 || has_shape(g, [3, 3, 4])) {
+        let area = s.byte(g.spans[skip].0)
+        let exchange = s.byte(g.spans[skip + 1].0)
+        if area >= '2' && (g.sep == '-' || exchange >= '2') { return true }
+    }
+    if g.sep == '.' || count < 2 || count > 4 || s.byte(g.spans[0].0) != '0' { return false }
+    let total: u64 = 0
+    for p in g.spans {
+        let n = p.1 - p.0
+        if n < 3 || n > 8 { return false }
+        total = total + n
+    }
+    total >= 10 && total <= 12
+}
+
+// The end of `(212) 555-0147`, or `start`.
+priv fn paren_phone_end(s: str, start: u64) -> u64 {
+    if digit_run(s, start + 1) != start + 4 || at(s, start + 4) != ')' { return start }
+    let i = start + 5
+    if at(s, i) == ' ' { i = i + 1 }
+    if digit_run(s, i) != i + 3 { return start }
+    let sep = at(s, i + 3)
+    if sep != '-' && sep != ' ' && sep != '.' { return start }
+    let end = digit_run(s, i + 4)
+    if end == i + 8 && !is_alnum(at(s, end)) { end } else { start }
+}
+
+// The end of a number such as `+44 20 7946 0958`, or `start`.
+priv fn international_end(s: str, start: u64) -> u64 {
+    let digits: u64 = 0
+    let end = start
+    let second_zero = false
+    let groups: u64 = 0
+    let i = start + 1
+    while true {
+        let stop = digit_run(s, i)
+        if stop == i || digits + (stop - i) > 15 { break }
+        groups = groups + 1
+        if groups == 2 && stop - i == 3 && s[i..stop] == "000" { second_zero = true }
+        digits = digits + (stop - i)
+        end = stop
+        i = stop
+        let seps: u64 = 0
+        while seps < 2 && (at(s, i) == ' ' || at(s, i) == '-' || at(s, i) == '.' || at(s, i) == '(' || at(s, i) == ')') {
+            i = i + 1
+            seps = seps + 1
+        }
+        if seps == 0 { break }
+    }
+    if digits >= 8 && !second_zero && !is_alnum(at(s, end)) && at(s, end) != '%' { end } else { start }
+}
+
+/// Checks the issuer prefix, the length and the Luhn digit. Spaces and dashes do not count.
+pub fn is_card_number(text: str) -> bool { is_card(text, 0, text.len()) }
+
+priv fn is_card(s: str, start: u64, end: u64) -> bool {
+    let d: Vec<u32> = []
+    for i in start..end {
+        let b = s.byte(i)
+        if is_digit(b) { d.push((b - '0').to_u32()) } else if b != ' ' && b != '-' { return false }
+    }
+    let n = d.len()
+    if n < 13 || n > 19 { return false }
+    let two = d[0] * 10 + d[1]
+    let four = two * 100 + d[2] * 10 + d[3]
+    let issuer = (d[0] == 4 && (n == 13 || n == 16 || n == 19))
+        || (n == 16 && ((two >= 51 && two <= 55) || (four >= 2221 && four <= 2720) || two == 35))
+        || (n == 15 && (two == 34 || two == 37))
+        || (n >= 16 && (four == 6011 || two == 65 || (four >= 6440 && four <= 6499) || two == 62))
+        || (n == 14 && (two == 30 || two == 36 || two == 38))
+        || ((two == 50 || two == 67 || two == 63) && n >= 16)
+    if !issuer { return false }
+    let sum: u32 = 0
+    let same = true
+    for i in 0..n {
+        let v = d[n - 1 - i]
+        if v != d[0] { same = false }
+        if i % 2 == 1 {
+            v = v * 2
+            if v > 9 { v = v - 9 }
+        }
+        sum = sum + v
+    }
+    sum % 10 == 0 && !same
+}
+
+priv fn is_ipv4(s: str, low: str, g: Groups) -> bool {
+    let v: Vec<u64> = []
+    for p in g.spans {
+        let n = p.1 - p.0
+        if n > 3 || (n > 1 && s.byte(p.0) == '0') { return false }
+        v.push(std.num.parse_u64(s[p.0..p.1].clone()) ?? 999)
+    }
+    if v[0] > 255 || v[1] > 255 || v[2] > 255 || v[3] > 255 { return false }
+    // Loopback, masks and "any" say nothing about a person. `1.0.0.0` is a version.
+    if v[0] == 0 || v[0] == 127 || (v[0] == 255 && v[1] == 255) || (v[1] == 0 && v[2] == 0 && v[3] == 0) { return false }
+    let start = g.spans[0].0
+    let near = low[low.floor_char_boundary(if start > 14 { start - 14 } else { 0 })..start]
+    !(near.contains("version") || near.contains("ver.") || near.contains("ver ") || near.contains("build") || near.contains("release") || near.contains("section"))
+}
+
+priv fn is_ipv6(t: str) -> bool {
+    let groups: u64 = 0
+    let long: u64 = 0
+    for g in t.split(":") {
+        if g.len() > 4 { return false }
+        if g.len() > 0 { groups = groups + 1 }
+        if g.len() >= 3 { long = long + 1 }
+    }
+    let short = t.find("::") ?? t.len()
+    if short < t.len() {
+        let again = t.find_from("::", short + 1) ?? t.len()
+        return again == t.len() && groups >= 3 && groups <= 7 && long >= 1
+    }
+    groups == 8 && long >= 1 && t.split(":").len() == 8
+}
+
+// IBAN and e-mail
+
+priv fn scan_iban(s: str, mut out: Vec<Match>) {
+    let i: u64 = 0
+    while i + 15 <= s.len() {
+        let head = is_upper(s.byte(i)) && is_upper(s.byte(i + 1)) && is_digit(s.byte(i + 2)) && is_digit(s.byte(i + 3))
+        if !head || is_alnum(before(s, i)) {
+            i = i + 1
+            continue
+        }
+        // Try the longest text first; a word can follow the number.
+        let best = i
+        let count: u64 = 0
+        let k = i
+        while count < 34 {
+            let b = at(s, k)
+            if b == ' ' && is_alnum(at(s, k + 1)) {
+                k = k + 1
+                continue
+            }
+            if !(is_digit(b) || is_upper(b)) { break }
+            count = count + 1
+            k = k + 1
+            if count >= 15 && !is_alnum(at(s, k)) && is_iban(s[i..k].clone()) { best = k }
+        }
+        if best > i { add(mut out, .Iban, i, best) }
+        i = std.num.max(best, i + 1)
+    }
+}
+
+/// Checks the length and the check digits of an IBAN. Spaces do not count.
+pub fn is_iban(text: str) -> bool {
+    let c: Vec<u8> = []
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if b == ' ' { continue }
+        if !(is_digit(b) || is_upper(b)) { return false }
+        c.push(b)
+    }
+    if c.len() < 15 || c.len() > 34 || !is_upper(c[0]) || !is_upper(c[1]) || !is_digit(c[2]) || !is_digit(c[3]) { return false }
+    let rest: u64 = 0
+    for i in 0..c.len() {
+        let b = c[(i + 4) % c.len()]
+        rest = if is_digit(b) { (rest * 10 + (b - '0').to_u64()) % 97 } else { (rest * 100 + (b - 'A').to_u64() + 10) % 97 }
+    }
+    rest == 1
+}
+
+priv fn scan_email(s: str, low: str, mut out: Vec<Match>) {
+    for i in 1..s.len() {
+        if s.byte(i) != '@' { continue }
+        let start = i
+        while start > 0 {
+            let b = s.byte(start - 1)
+            if !(is_alnum(b) || b == '.' || b == '_' || b == '-' || b == '+' || b == '%') { break }
+            start = start - 1
+        }
+        let end = i + 1
+        while is_alnum(at(s, end)) || at(s, end) == '.' || at(s, end) == '-' { end = end + 1 }
+        while end > i + 1 && !is_alnum(s.byte(end - 1)) { end = end - 1 }
+        if start == i || low[start..i] == "git" { continue }
+        let dot = end
+        while dot > i + 1 && s.byte(dot - 1) != '.' { dot = dot - 1 }
+        if dot <= i + 2 || end - dot < 2 || s.byte(i + 1) == '.' { continue }
+        let named = true
+        for k in dot..end { if !is_alpha(s.byte(k)) { named = false } }
+        // `icon@2x.png` is a file.
+        let tld = low[dot..end].clone()
+        let files: Vec<str> = ["png", "jpg", "jpeg", "gif", "svg", "pdf", "webp", "heic", "mp4", "js", "ts", "css"]
+        if named && !files.contains(tld) { add(mut out, .Email, start, end) }
+    }
+}
+
+// Keys and tokens
+
+priv fn is_token_byte(b: u8) -> bool { is_alnum(b) || b == '_' || b == '-' }
+
+priv fn token_end(s: str, start: u64) -> u64 {
+    let i = start
+    while is_token_byte(at(s, i)) { i = i + 1 }
+    i
+}
+
+// A known prefix and the smallest length of the text after it.
+priv fn known_prefixes() -> Vec<(str, u64)> {
+    [
+        ("sk-", 20), ("sk_live_", 10), ("sk_test_", 10), ("pk_live_", 10), ("pk_test_", 10), ("rk_live_", 10),
+        ("ghp_", 20), ("gho_", 20), ("ghu_", 20), ("ghs_", 20), ("ghr_", 20), ("github_pat_", 20), ("glpat-", 16),
+        ("xoxb-", 10), ("xoxp-", 10), ("xoxa-", 10), ("xoxr-", 10), ("xoxs-", 10), ("xapp-", 10),
+        ("AKIA", 16), ("ASIA", 16), ("AIza", 30), ("npm_", 30), ("pypi-", 20), ("dop_v1_", 20), ("hf_", 24),
+        ("shpat_", 20), ("whsec_", 16), ("SG.", 16), ("ya29.", 16), ("eyJ", 24), ("sq0atp-", 16), ("sntrys_", 20),
+    ]
+}
+
+priv fn scan_tokens(s: str, low: str, mut out: Vec<Match>) {
+    let prefixes = known_prefixes()
+    let i: u64 = 0
+    while i < s.len() {
+        if !is_token_byte(s.byte(i)) {
+            i = i + 1
+            continue
+        }
+        let end = token_end(s, i)
+        let found = false
+        for p in prefixes {
+            if !s[i..s.len()].starts_with(p.0) { continue }
+            // These formats have parts with a dot between them.
+            let stop = std.num.max(end, i + p.0.len())
+            if p.0 == "eyJ" || p.0.ends_with(".") {
+                while (at(s, stop) == '.' && is_token_byte(at(s, stop + 1))) || is_token_byte(at(s, stop)) { stop = stop + 1 }
+            }
+            let rest = s[i + p.0.len()..stop].clone()
+            if rest.len() >= p.1 && has_digit(rest) {
+                add(mut out, .Token, i, stop)
+                found = true
+                end = stop
+                break
+            }
+        }
+        if !found && looks_random(s[i..end].clone(), low[low.floor_char_boundary(if i > 24 { i - 24 } else { 0 })..i].clone()) {
+            add(mut out, .Token, i, end)
+        }
+        i = end
+    }
+}
+
+priv fn has_digit(s: str) -> bool {
+    for i in 0..s.len() { if is_digit(s.byte(i)) { return true } }
+    false
+}
+
+/// Shannon entropy in bits for each byte.
+pub fn entropy(s: str) -> f64 {
+    if s.is_empty() { return 0.0 }
+    let counts: Vec<u64> = Vec.filled(256, 0u64)
+    for i in 0..s.len() { counts[s.byte(i).to_u64()] = counts[s.byte(i).to_u64()] + 1 }
+    let sum = 0.0
+    for c in counts {
+        if c == 0 { continue }
+        let p = c.to_f64() / s.len().to_f64()
+        sum = sum - p * std.f64.log2(p)
+    }
+    sum
+}
+
+// Tells a random key from a long name, a UUID, a checksum or a date.
+priv fn looks_random(t: str, near: str) -> bool {
+    if t.len() < 24 { return false }
+    let digits: u64 = 0
+    let upper: u64 = 0
+    let lower: u64 = 0
+    let hex = true
+    let turns: u64 = 0
+    let run: u64 = 0
+    let longest: u64 = 0
+    let number: u64 = 0
+    let long_number: u64 = 0
+    for i in 0..t.len() {
+        let b = t.byte(i)
+        if is_digit(b) {
+            digits = digits + 1
+            number = number + 1
+            long_number = std.num.max(long_number, number)
+        } else { number = 0 }
+        if is_upper(b) { upper = upper + 1 }
+        if is_lower(b) {
+            lower = lower + 1
+            run = run + 1
+            longest = std.num.max(longest, run)
+        } else { run = 0 }
+        if !is_hex(b) { hex = false }
+        if i > 0 && is_digit(b) != is_digit(t.byte(i - 1)) { turns = turns + 1 }
+    }
+    if hex {
+        // 40 digits is a commit id. 32 and 64 can be a checksum, which its label shows.
+        for word in ["md5", "sha", "checksum", "digest", "commit", "hash"] { if near.contains(word) { return false } }
+        let one_case = upper == 0 || lower == 0
+        return (t.len() == 32 || t.len() == 48 || t.len() >= 56) && one_case && digits >= 4 && upper + lower >= 4 && turns >= 6
+    }
+    digits >= 3 && upper >= 3 && lower >= 3 && turns >= 4 && longest <= 6 && long_number <= 6 && entropy(t) >= 3.8
+}
+
+// Values after a label
+
+priv fn password_labels() -> Vec<str> {
+    ["password", "passwd", "passphrase", "passcode", "pwd", "kata sandi", "passwort", "contraseña", "mot de passe", "senha"]
+}
+
+priv fn token_labels() -> Vec<str> {
+    [
+        "api key", "api_key", "api-key", "apikey", "access key", "access_key", "access-key", "secret key", "secret_key",
+        "client secret", "client_secret", "access token", "access_token", "auth token", "auth_token", "private key",
+        "private_key", "recovery key", "license key", "token", "secret",
+    ]
+}
+
+priv fn is_password_label(text: str) -> bool {
+    let t = std.text.ascii_lower_str(text).trim()
+    while t.ends_with(":") || t.ends_with("*") { t = t[0..t.len() - 1].clone().trim() }
+    password_labels().contains(t)
+}
+
+@derive(Copy, Eq) enum Link { None, Sign, Gap, Is, Space }
+
+// What is between a label that ends at `i` and its value, and where the value starts.
+priv fn after_label(s: str, low: str, i: u64) -> (Link, u64) {
+    let k = i
+    while at(s, k) == '"' || at(s, k) == '\'' || at(s, k) == ' ' || at(s, k) == '*' { k = k + 1 }
+    let link: Link = .None
+    if at(s, k) == ':' || at(s, k) == '=' {
+        link = .Sign
+        while at(s, k) == ':' || at(s, k) == '=' || at(s, k) == '>' { k = k + 1 }
+    } else if at(s, k) == '\n' {
+        link = .Gap
+    } else if low[k..low.len()].starts_with("is ") || low[k..low.len()].starts_with("is: ") {
+        link = .Is
+        k = k + 3
+    } else if at(s, i) == ' ' {
+        link = .Space
+    }
+    while at(s, k) == ' ' || at(s, k) == '\n' || at(s, k) == '"' || at(s, k) == '\'' || at(s, k) == '`' { k = k + 1 }
+    (link, k)
+}
+
+// The value ends at a space, or at the quote that closes it.
+priv fn value_end(s: str, start: u64) -> u64 {
+    let q = before(s, start)
+    let quoted = q == '"' || q == '\'' || q == '`'
+    let i = start
+    while i < s.len() && s.byte(i) != '\n' {
+        let b = s.byte(i)
+        if quoted && b == q { return i }
+        if !quoted && b == ' ' { break }
+        i = i + 1
+    }
+    while !quoted && i > start && (s.byte(i - 1) == ',' || s.byte(i - 1) == ';') { i = i - 1 }
+    i
+}
+
+priv fn scan_labels(s: str, low: str, mut out: Vec<Match>) {
+    for label in password_labels() {
+        for i in label_ends(low, label) {
+            let (link, start) = after_label(s, low, i)
+            if link == .None || link == .Space { continue }
+            let end = value_end(s, start)
+            let value = s[start..end].clone()
+            if value.len() < 3 || is_masked(value) || is_common_word(value) || is_code(value) { continue }
+            // Without a sign, or before more words, a plain word is ordinary text.
+            let more = at(s, end) == ' ' && at(s, end + 1) != 0
+            if (link != .Sign || (more && label != "passphrase")) && !has_code_look(value) { continue }
+            if label == "passphrase" && link == .Sign {
+                while end < s.len() && s.byte(end) != '\n' && s.byte(end) != '"' { end = end + 1 }
+            }
+            add(mut out, .Password, start, end)
+        }
+    }
+    for label in token_labels() {
+        for i in label_ends(low, label) {
+            let (link, start) = after_label(s, low, i)
+            if link == .None || link == .Space { continue }
+            add_token_value(s, low, start, mut out)
+        }
+    }
+    for i in label_ends(low, "bearer") {
+        if at(s, i) == ' ' { add_token_value(s, low, i + 1, mut out) }
+    }
+    scan_digit_labels(s, low, mut out)
+}
+
+priv fn add_token_value(s: str, low: str, start: u64, mut out: Vec<Match>) {
+    let from = start
+    for scheme in ["bearer ", "basic "] {
+        if low[from..low.len()].starts_with(scheme) { from = from + scheme.len() }
+    }
+    let end = value_end(s, from)
+    if end < from + 8 { return }
+    let letters = false
+    for i in from..end {
+        let b = s.byte(i)
+        if is_alpha(b) { letters = true }
+        if !(is_token_byte(b) || b == '+' || b == '/' || b == '=' || b == '.' || b == '~' || b == ':') { return }
+    }
+    let value = s[from..end].clone()
+    if letters && has_digit(value) && !value.contains("//") { add(mut out, .Token, from, end) }
+}
+
+// Labels that only a number of a known length can follow.
+priv fn scan_digit_labels(s: str, low: str, mut out: Vec<Match>) {
+    let rules: Vec<(str, SensitiveKind, u64, u64)> = [
+        ("pin", .Password, 4, 8), ("pin code", .Password, 4, 8), ("cvv", .Card, 3, 4), ("cvc", .Card, 3, 4),
+        ("one-time code", .Password, 4, 8), ("verification code", .Password, 4, 8), ("otp", .Password, 4, 8),
+        ("phone", .Phone, 7, 15), ("phone number", .Phone, 7, 15), ("mobile", .Phone, 7, 15), ("tel", .Phone, 7, 15),
+        ("telephone", .Phone, 7, 15), ("cell", .Phone, 7, 15), ("fax", .Phone, 7, 15), ("whatsapp", .Phone, 7, 15),
+        ("ssn", .Ssn, 9, 9),
+    ]
+    for r in rules {
+        for i in label_ends(low, r.0) {
+            let (link, start) = after_label(s, low, if at(s, i) == '.' { i + 1 } else { i })
+            if link == .None || (link == .Space && r.1 != .Phone && r.0 != "cvv" && r.0 != "cvc" && r.0 != "ssn") { continue }
+            let end = start
+            let digits: u64 = 0
+            let k = start
+            while k < s.len() {
+                let b = s.byte(k)
+                if is_digit(b) {
+                    digits = digits + 1
+                    end = k + 1
+                } else if !(r.1 == .Phone && (b == ' ' || b == '-' || b == '.' || b == '(' || b == ')' || b == '+')) { break }
+                k = k + 1
+            }
+            if digits >= r.2 && digits <= r.3 && !is_alnum(at(s, end)) { add(mut out, r.1, start, end) }
+        }
+    }
+}
+
+// The end of each place where the label is a complete word. `_` before it is allowed: `DB_PASSWORD`.
+priv fn label_ends(low: str, label: str) -> Vec<u64> {
+    let out: Vec<u64> = []
+    let from: u64 = 0
+    while from < low.len() {
+        let i = low.find_from(label, from) ?? low.len()
+        if i == low.len() { break }
+        let end = i + label.len()
+        if !is_alnum(before(low, i)) && !is_alnum(at(low, end)) && at(low, end) != '_' { out.push(end) }
+        from = end
+    }
+    out
+}
+
+// A digit or a sign: `hunter2`, `S3cr3t!`.
+priv fn has_code_look(s: str) -> bool {
+    let word_end = s.len()
+    while word_end > 0 && (s.byte(word_end - 1) == '.' || s.byte(word_end - 1) == ',' || s.byte(word_end - 1) == '?' || s.byte(word_end - 1) == ':') { word_end = word_end - 1 }
+    for i in 0..word_end {
+        let b = s.byte(i)
+        if is_digit(b) || (b < 128 && !is_alpha(b) && b != '-' && b != '\'' && b != '/') { return true }
+    }
+    false
+}
+
+priv fn is_masked(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if is_alnum(b) { return false }
+        if b < 128 && b != '*' && b != '.' && b != '_' && b != '-' && b != ' ' { return false }
+    }
+    true
+}
+
+// `os.environ`, `getPassword()`: program text and not a value.
+priv fn is_code(s: str) -> bool {
+    if has_digit(s) { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b == '(' || b == '[' || b == '.' || b == '{' || b == '<' || b == '$') && (i == 0 || is_alpha(s.byte(i - 1))) { return true }
+    }
+    false
+}
+
+priv fn is_common_word(value: str) -> bool {
+    let t = std.text.ascii_lower_str(value)
+    while !t.is_empty() && t.byte(t.len() - 1) < 128 && !is_alnum(t.byte(t.len() - 1)) { t = t[0..t.len() - 1].clone() }
+    let words: Vec<str> = [
+        "string", "str", "text", "varchar", "char", "bool", "boolean", "null", "nil", "none", "true", "false", "required",
+        "optional", "undefined", "hidden", "must", "minimum", "enter", "your", "forgot", "incorrect", "invalid", "wrong",
+        "reset", "change", "show", "hide", "strong", "weak", "medium", "saved", "set", "not", "the", "password", "changed",
+        "expired", "updated", "enabled", "disabled", "yes", "on", "off", "n/a", "unknown", "empty", "missing", "any", "never",
+    ]
+    words.contains(t)
+}

@@ -1,0 +1,153 @@
+namespace raster
+
+/// ImageIO and CoreGraphics calls. Provide this once at the root of the program.
+pub extern service Native {
+    fn size(path: [u8], mut out: [f64]) -> i32 = "bs_raster_size";
+    fn load(path: [u8], mut rgba: [u8]) -> i32 = "bs_raster_load";
+    fn save(path: [u8], rgba: [u8], w: u32, h: u32, dpi: f64, kind: i32, quality: f64) -> i32 = "bs_raster_save";
+    fn draw(mut premultiplied: [u8], w: u32, h: u32, nums: [f64], text: [u8]) -> i32 = "bs_raster_draw";
+    fn measure(text: [u8], font_size: f64, bold: i32) -> f64 = "bs_raster_measure";
+}
+
+/// A picture: RGBA8, straight alpha, sRGB, top-left origin, `w * 4` bytes in each row.
+/// `dpi` is 72 for a normal display and 144 for a Retina capture.
+pub struct Image { pub w: u64, pub h: u64, pub rgba: Vec<u8>, pub dpi: f64 = 72.0 }
+
+@derive(Copy, Eq, Show)
+pub struct ImageSize { pub w: u64, pub h: u64, pub dpi: f64 }
+
+@derive(Eq, Show)
+pub enum Error {
+    /// The file is missing or not readable.
+    Open { path: str }
+    /// The file is not a picture that macOS can read.
+    Decode { path: str }
+    /// The picture could not be encoded.
+    Encode { path: str }
+    /// The folder is missing, full or not writable.
+    Write { path: str }
+    /// An empty picture or area, or a picture that is too large.
+    BadSize
+    /// CoreGraphics could not draw.
+    Draw
+    /// Scroll frame `frame` (from 0) has a different size from frame 0.
+    FrameSize { frame: u64 }
+    /// Scroll frame `frame` has no common part with the frame before it.
+    NoOverlap { frame: u64 }
+}
+
+/// A plain sentence for the user.
+pub fn Error.message(e: Error) -> str {
+    match e {
+        .Open { path } => "Cannot open ${path}"
+        .Decode { path } => "${path} is not a readable picture"
+        .Encode { path } => "Cannot encode ${path}"
+        .Write { path } => "Cannot write ${path}"
+        .BadSize => "The picture or the area has an unusable size"
+        .Draw => "Cannot draw the picture"
+        .FrameSize { frame } => "Scroll frame ${frame + 1} has a different size"
+        .NoOverlap { frame } => "Scroll frames ${frame} and ${frame + 1} do not overlap. Scroll more slowly"
+    }
+}
+
+/// One gigapixel: 4 GB. A larger picture is an error, not a crash.
+priv const MAX_PIXELS: u64 = 1_000_000_000
+
+/// A picture filled with one colour, `0xRRGGBB` and alpha.
+pub fn Image.filled(w: u64, h: u64, rgb: u32, alpha: u8) -> Image {
+    let px: [u8; 4] = [(rgb >> 16).to_u8(), (rgb >> 8).to_u8(), rgb.to_u8(), alpha]
+    let data = Vec.zeroed_u8(w * h * 4)
+    if data.len() > 0 {
+        for i in 0..4u64 { data[i] = px[i] }
+        let done: u64 = 4
+        while done < data.len() {
+            let n = std.num.min(done, data.len() - done)
+            data.copy_within(done, 0, n)
+            done = done + n
+        }
+    }
+    Image { w, h, rgba: data }
+}
+
+/// The pixel at `x`, `y` as `0xRRGGBBAA`, or 0 outside the picture.
+pub fn Image.pixel(img: Image, x: u64, y: u64) -> u32 {
+    if x >= img.w || y >= img.h { return 0 }
+    let i = (y * img.w + x) * 4
+    let d = img.rgba.view_of()
+    (d[i].to_u32() << 24) | (d[i + 1].to_u32() << 16) | (d[i + 2].to_u32() << 8) | d[i + 3].to_u32()
+}
+
+/// True when no pixel is transparent.
+pub fn Image.is_opaque(img: Image) -> bool { opaque_bytes(img.rgba.view_of()) }
+
+priv fn opaque_bytes(d: [u8]) -> bool {
+    let n = d.len()
+    let at: u64 = 0
+    while at + 64 <= n {
+        let a = std.simd.u8x16.min(std.simd.u8x16.load_slice(d, at), std.simd.u8x16.load_slice(d, at + 16))
+        let b = std.simd.u8x16.min(std.simd.u8x16.load_slice(d, at + 32), std.simd.u8x16.load_slice(d, at + 48))
+        let m = std.simd.u8x16.min(a, b)
+        let l = std.simd.u8x16.to_array(m)
+        if l[3] & l[7] & l[11] & l[15] != 255 { return false }
+        at = at + 64
+    }
+    while at + 4 <= n {
+        if d[at + 3] != 255 { return false }
+        at = at + 4
+    }
+    true
+}
+
+/// The upright size of a picture file, without a full decode.
+pub fn size(path: str) -> ImageSize needs { Native } fails { Error } {
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    let code = Native.size(path, mut out)
+    if code == 0 - 1 { fail .Open { path: path.clone() } }
+    if code != 0 { fail .Decode { path: path.clone() } }
+    ImageSize { w: out[0].to_u64(), h: out[1].to_u64(), dpi: out[2] }
+}
+
+/// Reads a PNG, JPEG, HEIC or other ImageIO file, turned upright and converted to sRGB.
+pub fn load(path: str) -> Image needs { Native } fails { Error } {
+    let s = size(path)?
+    if s.w * s.h > MAX_PIXELS { fail .BadSize }
+    let rgba = Vec.zeroed_u8(s.w * s.h * 4)
+    if Native.load(path, mut rgba) != 0 { fail .Decode { path: path.clone() } }
+    Image { w: s.w, h: s.h, rgba, dpi: s.dpi }
+}
+
+priv fn save(img: Image, path: str, kind: i32, quality: f64) needs { Native } fails { Error } {
+    if img.w == 0 || img.h == 0 || img.rgba.len() != img.w * img.h * 4 { fail .BadSize }
+    let code = Native.save(path, img.rgba, img.w.to_u32(), img.h.to_u32(), img.dpi, kind, quality)
+    if code == 0 { return }
+    if code == 0 - 5 { fail .BadSize }
+    if code == 0 - 4 { fail .Write { path: path.clone() } }
+    fail .Encode { path: path.clone() }
+}
+
+/// Writes a PNG. Pixels and transparency are kept exactly.
+pub fn save_png(img: Image, path: str) needs { Native } fails { Error } { save(img, path, 0, 1.0)? }
+
+/// Writes a JPEG. `quality` goes from 0.0 to 1.0. Transparent parts become white.
+pub fn save_jpg(img: Image, path: str, quality: f64) needs { Native } fails { Error } {
+    let q = std.f64.clamp(quality, 0.0, 1.0)
+    if img.is_opaque() {
+        save(img, path, 1, q)?
+        return
+    }
+    let flat = Image { w: img.w, h: img.h, rgba: over_white(img.rgba.view_of()), dpi: img.dpi }
+    save(flat, path, 1, q)?
+}
+
+priv fn over_white(src: [u8]) -> Vec<u8> {
+    let out = Vec.zeroed_u8(src.len())
+    let d = out.view_of_mut()
+    let i: u64 = 0
+    while i + 4 <= src.len() {
+        let a = src[i + 3].to_u32()
+        for k in 0..3u64 { d[i + k] = ((src[i + k].to_u32() * a + 255 * (255 - a) + 127) / 255).to_u8() }
+        d[i + 3] = 255
+        i = i + 4
+    }
+    out
+}

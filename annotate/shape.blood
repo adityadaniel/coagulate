@@ -1,0 +1,319 @@
+namespace annotate
+
+priv const LINE_HEIGHT: f64 = 1.25
+priv const MIN_FONT: f64 = 4.0
+priv const MAX_FONT: f64 = 1000.0
+priv const MIN_LENS: f64 = 4.0
+
+/// The space between the text and the edge of its box.
+pub fn text_padding(font_size: f64) -> f64 { font_size * 0.25 }
+
+/// An estimate of the text box, padding included, for use before the renderer measures the text.
+pub fn estimate_text(text: str, font_size: f64) -> Rect {
+    let widest: f64 = 0.0
+    let lines: f64 = 1.0
+    let width: f64 = 0.0
+    for c in text.chars() {
+        if c == 10 {
+            lines = lines + 1.0
+            width = 0.0
+        } else {
+            width = width + (if c >= 0x1100 { 1.0 } else { 0.56 })
+            widest = std.f64.max(widest, width)
+        }
+    }
+    let pad = text_padding(font_size)
+    Rect {
+        x: 0.0, y: 0.0
+        w: std.f64.max(widest, 0.5) * font_size + 2.0 * pad
+        h: lines * font_size * LINE_HEIGHT + 2.0 * pad
+    }
+}
+
+/// The radius of a step badge.
+pub fn step_radius(s: Style) -> f64 { s.font_size * 0.8 }
+
+/// The blur strength (standard deviation) that a style gives.
+pub fn blur_radius(s: Style) -> f64 { 2.0 + s.width * 1.5 }
+
+/// The cell size of a pixelate layer.
+pub fn pixel_block(s: Style) -> f64 { (4.0 + s.width * 2.0).round() }
+
+/// Black or white, whichever is easier to read on `color`.
+pub fn contrast_color(color: u32) -> u32 {
+    let r = ((color >> 16) & 255).to_f64()
+    let g = ((color >> 8) & 255).to_f64()
+    let b = (color & 255).to_f64()
+    if 0.299 * r + 0.587 * g + 0.114 * b > 160.0 { 0x000000 } else { 0xFFFFFF }
+}
+
+priv fn limit(v: f64, lo: f64, hi: f64, fallback: f64) -> f64 {
+    if v.is_nan() { fallback } else { std.f64.clamp(v, lo, hi) }
+}
+
+/// The style with one change. Values stay in range; NaN changes nothing.
+pub fn Style.with(s: Style, change: StyleChange) -> Style {
+    match change {
+        .Color { rgb } => Style { color: rgb & 0xFFFFFF, ..s },
+        .Width { px } => Style { width: limit(px, 1.0, 200.0, s.width), ..s },
+        .Opacity { value } => Style { opacity: limit(value, 0.0, 1.0, s.opacity), ..s },
+        .FontSize { px } => Style { font_size: limit(px, MIN_FONT, MAX_FONT, s.font_size), ..s },
+        .TextBg { on } => Style { text_bg: on, ..s },
+        .Fill { on } => Style { fill: on, ..s },
+    }
+}
+
+priv fn style_ok(s: Style) -> bool {
+    s.color <= 0xFFFFFF && s.width >= 1.0 && s.width <= 200.0 && s.opacity >= 0.0 && s.opacity <= 1.0
+        && s.font_size >= MIN_FONT && s.font_size <= MAX_FONT
+}
+
+/// The tool that makes this shape.
+pub fn Shape.tool(s: Shape) -> Tool {
+    match s {
+        .Arrow { .. } => .Arrow,
+        .Line { .. } => .Line,
+        .Rect { .. } => .Rect,
+        .RoundRect { .. } => .RoundRect,
+        .Ellipse { .. } => .Ellipse,
+        .Pen { .. } => .Pen,
+        .Text { .. } => .Text,
+        .Blur { .. } => .Blur,
+        .Pixelate { .. } => .Pixelate,
+        .Highlight { .. } => .Highlight,
+        .Magnifier { .. } => .Magnifier,
+        .Step { .. } => .Step,
+        .Emoji { .. } => .Emoji,
+    }
+}
+
+priv fn circle_rect(c: Point, r: f64) -> Rect { Rect { x: c.x - r, y: c.y - r, w: 2.0 * r, h: 2.0 * r } }
+
+priv fn union(a: Rect, b: Rect) -> Rect {
+    Rect.from_corners(
+        Point { x: std.f64.min(a.x, b.x), y: std.f64.min(a.y, b.y) },
+        Point { x: std.f64.max(a.right(), b.right()), y: std.f64.max(a.bottom(), b.bottom()) },
+    )
+}
+
+/// The bounds of the geometry, without the stroke width.
+pub fn Layer.bounds(l: Layer) -> Rect {
+    match l.shape {
+        .Arrow { a, b } | .Line { a, b } => Rect.from_corners(a, b),
+        .Pen { points } => points_bounds(points),
+        .Magnifier { source, radius, lens, zoom } => union(circle_rect(source, radius), circle_rect(lens, radius * zoom)),
+        .Step { center } => circle_rect(center, step_radius(l.style)),
+        .Rect { rect } | .Ellipse { rect } | .Blur { rect } | .Pixelate { rect } | .Highlight { rect } => rect,
+        .RoundRect { rect, .. } => rect,
+        .Text { rect, .. } | .Emoji { rect, .. } => rect,
+    }
+}
+
+priv fn shape_finite(s: Shape) -> bool {
+    match s {
+        .Arrow { a, b } | .Line { a, b } => a.is_finite() && b.is_finite(),
+        .Pen { points } => points.len() > 0 && points.all { p => p.is_finite() },
+        .Magnifier { source, radius, lens, zoom } => source.is_finite() && lens.is_finite() && radius > 0.0
+            && radius.is_finite() && zoom > 0.0 && zoom.is_finite(),
+        .Step { center } => center.is_finite(),
+        .Rect { rect } | .Ellipse { rect } | .Blur { rect } | .Pixelate { rect } | .Highlight { rect } => box_ok(rect),
+        .RoundRect { rect, radius } => box_ok(rect) && radius >= 0.0 && radius.is_finite(),
+        .Text { rect, .. } | .Emoji { rect, .. } => box_ok(rect),
+    }
+}
+
+priv fn box_ok(r: Rect) -> bool { r.is_finite() && r.w >= 0.0 && r.h >= 0.0 }
+
+/// The shape moved by `dx`, `dy`.
+pub fn Shape.moved(s: Shape, dx: f64, dy: f64) -> Shape {
+    match s {
+        .Arrow { a, b } => .Arrow { a: shift_point(a, dx, dy), b: shift_point(b, dx, dy) },
+        .Line { a, b } => .Line { a: shift_point(a, dx, dy), b: shift_point(b, dx, dy) },
+        .Pen { points } => .Pen { points: [shift_point(p, dx, dy) for p in points] },
+        .Magnifier { source, radius, lens, zoom } =>
+            .Magnifier { source: shift_point(source, dx, dy), radius, lens: shift_point(lens, dx, dy), zoom },
+        .Step { center } => .Step { center: shift_point(center, dx, dy) },
+        .Rect { rect } => .Rect { rect: rect.offset(dx, dy) },
+        .RoundRect { rect, radius } => .RoundRect { rect: rect.offset(dx, dy), radius },
+        .Ellipse { rect } => .Ellipse { rect: rect.offset(dx, dy) },
+        .Blur { rect } => .Blur { rect: rect.offset(dx, dy) },
+        .Pixelate { rect } => .Pixelate { rect: rect.offset(dx, dy) },
+        .Highlight { rect } => .Highlight { rect: rect.offset(dx, dy) },
+        .Text { rect, text } => .Text { rect: rect.offset(dx, dy), text: text.clone() },
+        .Emoji { rect, text } => .Emoji { rect: rect.offset(dx, dy), text: text.clone() },
+    }
+}
+
+/// The seven outline points of an arrow. See `DrawOp.Arrow`.
+pub fn arrow_outline(a: Point, b: Point, width: f64) -> Vec<Point> {
+    let len = a.dist(b)
+    if len <= 0.0 { return [] }
+    let ux = (b.x - a.x) / len
+    let uy = (b.y - a.y) / len
+    let head = std.f64.min(std.f64.max(width * 4.0, 12.0), len)
+    let barb = head * 0.5
+    let half = std.f64.min(width / 2.0, barb)
+    let neck = Point { x: b.x - ux * head, y: b.y - uy * head }
+    // (uy, -ux) points to the left of the direction of travel on a top-left origin screen.
+    [
+        shift_point(a, uy * half, 0.0 - ux * half),
+        shift_point(neck, uy * half, 0.0 - ux * half),
+        shift_point(neck, uy * barb, 0.0 - ux * barb),
+        b,
+        shift_point(neck, 0.0 - uy * barb, ux * barb),
+        shift_point(neck, 0.0 - uy * half, ux * half),
+        shift_point(a, 0.0 - uy * half, ux * half),
+    ]
+}
+
+priv fn in_ellipse(r: Rect, p: Point) -> bool {
+    if r.w <= 0.0 || r.h <= 0.0 { return false }
+    let c = r.center()
+    let x = (p.x - c.x) / (r.w / 2.0)
+    let y = (p.y - c.y) / (r.h / 2.0)
+    x * x + y * y <= 1.0
+}
+
+priv fn hits_box(r: Rect, p: Point, reach: f64, solid: bool, round: bool) -> bool {
+    let outer = r.grow(reach)
+    if !(if round { in_ellipse(outer, p) } else { outer.contains(p) }) { return false }
+    if solid { return true }
+    let inner = r.grow(0.0 - reach)
+    if inner.w <= 0.0 || inner.h <= 0.0 { return true }
+    !(if round { in_ellipse(inner, p) } else { inner.contains(p) })
+}
+
+/// Is `p` on the painted part of the layer? `tolerance` is extra reach in image pixels.
+/// With `inside`, the empty area in a box or an ellipse is also a hit.
+pub fn Layer.hits(l: Layer, p: Point, tolerance: f64, inside: bool) -> bool {
+    let stroke = l.style.width / 2.0 + tolerance
+    let solid = inside || l.style.fill
+    match l.shape {
+        .Line { a, b } => segment_distance(p, a, b) <= stroke,
+        .Arrow { a, b } => segment_distance(p, a, b) <= stroke || polygon_contains(arrow_outline(a, b, l.style.width), p),
+        .Pen { points } => path_distance(p, points) <= stroke,
+        .Rect { rect } => hits_box(rect, p, stroke, solid, false),
+        .RoundRect { rect, .. } => hits_box(rect, p, stroke, solid, false),
+        .Ellipse { rect } => hits_box(rect, p, stroke, solid, true),
+        .Blur { rect } | .Pixelate { rect } | .Highlight { rect } => rect.grow(tolerance).contains(p),
+        .Text { rect, .. } | .Emoji { rect, .. } => rect.grow(tolerance).contains(p),
+        .Magnifier { source, radius, lens, zoom } =>
+            p.dist(source) <= radius + stroke || p.dist(lens) <= radius * zoom + stroke,
+        .Step { center } => p.dist(center) <= step_radius(l.style) + tolerance,
+    }
+}
+
+/// The handles of a layer: 8 for a box or a pen path, 4 corners for text, a badge or an emoji,
+/// 2 ends for a line or an arrow, 3 for a magnifier.
+pub fn Layer.handles(l: Layer) -> Vec<HandlePoint> {
+    match l.shape {
+        .Arrow { a, b } | .Line { a, b } => [HandlePoint { handle: .Start, at: a }, HandlePoint { handle: .End, at: b }],
+        .Magnifier { source, radius, lens, .. } => [
+            HandlePoint { handle: .Start, at: source },
+            HandlePoint { handle: .End, at: lens },
+            HandlePoint { handle: .Radius, at: Point { x: source.x + radius, y: source.y } },
+        ],
+        .Text { .. } | .Step { .. } | .Emoji { .. } => rect_handles(l.bounds()).filter { h => is_corner(h.handle) },
+        .Rect { .. } | .RoundRect { .. } | .Ellipse { .. } | .Pen { .. } | .Blur { .. } | .Pixelate { .. } | .Highlight { .. } =>
+            rect_handles(l.bounds()),
+    }
+}
+
+priv fn map_axis(v: f64, from_at: f64, from_len: f64, to_at: f64, to_len: f64) -> f64 {
+    if from_len <= 0.0 { return to_at + to_len / 2.0 }
+    to_at + (v - from_at) / from_len * to_len
+}
+
+priv fn map_point(p: Point, was: Rect, now: Rect) -> Point {
+    Point { x: map_axis(p.x, was.x, was.w, now.x, now.w), y: map_axis(p.y, was.y, was.h, now.y, now.h) }
+}
+
+/// The layer made to fit in `to`. Text, badges and emoji keep their proportions and change size.
+pub fn Layer.fit(l: Layer, to: Rect) -> Layer {
+    let r = Rect { x: to.x, y: to.y, w: std.f64.max(to.w, 1.0), h: std.f64.max(to.h, 1.0) }
+    let was = l.bounds()
+    let style = l.style
+    let shape: Shape = match l.shape {
+        .Arrow { a, b } => .Arrow { a: map_point(a, was, r), b: map_point(b, was, r) },
+        .Line { a, b } => .Line { a: map_point(a, was, r), b: map_point(b, was, r) },
+        .Pen { points } => .Pen { points: [map_point(p, was, r) for p in points] },
+        .Rect { .. } => .Rect { rect: r },
+        .RoundRect { radius, .. } => .RoundRect { rect: r, radius },
+        .Ellipse { .. } => .Ellipse { rect: r },
+        .Blur { .. } => .Blur { rect: r },
+        .Pixelate { .. } => .Pixelate { rect: r },
+        .Highlight { .. } => .Highlight { rect: r },
+        .Text { rect, text } => {
+            let scale = std.f64.min(r.w / std.f64.max(rect.w, 1.0), r.h / std.f64.max(rect.h, 1.0))
+            let font = std.f64.clamp(style.font_size * scale, MIN_FONT, MAX_FONT)
+            let real = font / style.font_size
+            style = Style { font_size: font, ..style }
+            .Text { rect: Rect { x: r.x, y: r.y, w: rect.w * real, h: rect.h * real }, text: text.clone() }
+        }
+        .Emoji { text, .. } => {
+            let side = std.f64.max(std.f64.min(r.w, r.h), MIN_FONT)
+            .Emoji { rect: Rect { x: r.x, y: r.y, w: side, h: side }, text: text.clone() }
+        }
+        .Step { .. } => {
+            style = style.with(.FontSize { px: std.f64.min(r.w, r.h) / 1.6 })
+            .Step { center: r.center() }
+        }
+        .Magnifier { source, radius, lens, zoom } => {
+            let scale = std.f64.min(r.w / std.f64.max(was.w, 1.0), r.h / std.f64.max(was.h, 1.0))
+            .Magnifier { source: map_point(source, was, r), radius: std.f64.max(radius * scale, MIN_LENS), lens: map_point(lens, was, r), zoom }
+        }
+    }
+    Layer { id: l.id, shape, style, hidden: l.hidden }
+}
+
+/// Scales `r` from the corner opposite to `handle`. The scale is the larger of the two directions.
+priv fn scale_corner(r: Rect, handle: Handle, dx: f64, dy: f64, min_scale: f64) -> Rect {
+    if r.w <= 0.0 || r.h <= 0.0 { return r }
+    let west = handle is .NW | .SW
+    let north = handle is .NW | .NE
+    let sx = (r.w + (if west { 0.0 - dx } else { dx })) / r.w
+    let sy = (r.h + (if north { 0.0 - dy } else { dy })) / r.h
+    let scale = std.f64.max(std.f64.max(sx, sy), min_scale)
+    let w = r.w * scale
+    let h = r.h * scale
+    Rect { x: if west { r.right() - w } else { r.x }, y: if north { r.bottom() - h } else { r.y }, w, h }
+}
+
+/// The layer after `handle` moves by `dx`, `dy`. With `shift`, a line snaps to 45 degrees and a
+/// corner keeps the proportions of the box. A handle that the layer does not have changes nothing.
+pub fn Layer.drag_handle(l: Layer, handle: Handle, dx: f64, dy: f64, shift: bool) -> Layer {
+    if !l.handles().any({ h => h.handle == handle }) { return l.clone() }
+    let shape: Shape = match l.shape {
+        .Arrow { a, b } => {
+            let (p, q) = drag_end(a, b, handle, dx, dy, shift)
+            .Arrow { a: p, b: q }
+        }
+        .Line { a, b } => {
+            let (p, q) = drag_end(a, b, handle, dx, dy, shift)
+            .Line { a: p, b: q }
+        }
+        .Magnifier { source, radius, lens, zoom } => match handle {
+            .Start => .Magnifier { source: shift_point(source, dx, dy), radius, lens, zoom },
+            .End => .Magnifier { source, radius, lens: shift_point(lens, dx, dy), zoom },
+            _ => {
+                let edge = Point { x: source.x + radius + dx, y: source.y + dy }
+                .Magnifier { source, radius: std.f64.max(source.dist(edge), MIN_LENS), lens, zoom }
+            }
+        },
+        .Text { rect, .. } => return l.fit(scale_corner(rect, handle, dx, dy, MIN_FONT / l.style.font_size)),
+        .Emoji { rect, .. } => return l.fit(scale_corner(rect, handle, dx, dy, MIN_FONT / std.f64.max(rect.w, 1.0))),
+        .Step { .. } => return l.fit(scale_corner(l.bounds(), handle, dx, dy, MIN_FONT / l.style.font_size)),
+        .Rect { .. } | .RoundRect { .. } | .Ellipse { .. } | .Pen { .. } | .Blur { .. } | .Pixelate { .. } | .Highlight { .. } =>
+            return l.fit(drag_rect(l.bounds(), handle, dx, dy, shift)),
+    }
+    Layer { id: l.id, shape, style: l.style, hidden: l.hidden }
+}
+
+priv fn drag_end(a: Point, b: Point, handle: Handle, dx: f64, dy: f64, shift: bool) -> (Point, Point) {
+    if handle is .Start {
+        let p = shift_point(a, dx, dy)
+        return (if shift { snap_angle(b, p) } else { p }, b)
+    }
+    let p = shift_point(b, dx, dy)
+    (a, if shift { snap_angle(a, p) } else { p })
+}

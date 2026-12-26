@@ -1,0 +1,87 @@
+namespace share
+
+/// A rectangle in image pixels, top-left origin.
+@derive(Copy, Eq, Show) pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// Where the bytes `start..end` of a line are in the image.
+@derive(Copy) pub struct Span { pub start: u64, pub end: u64, pub rect: Rect }
+
+/// One recognized line. Only `ocr_detail` fills `spans`.
+pub struct OcrBox { pub rect: Rect, pub text: str, pub spans: Vec<Span> = [] }
+
+/// The boxes of one image, in reading order.
+pub struct OcrResult { pub path: str, pub boxes: Vec<OcrBox> }
+
+/// Reads the text of an image in the background. Posts `ocr.done` (path, text) or `ocr.error`.
+pub fn ocr(path: str) needs { Native } fails { ShareError } { start_vision(path, 0)? }
+
+/// Posts `ocr.boxes` (path, then one `x,y,w,h,text` field for each line) or `ocr.error`.
+pub fn ocr_boxes(path: str) needs { Native } fails { ShareError } { start_vision(path, 1)? }
+
+/// As `ocr_boxes`, but posts `ocr.detail`, which also has the place of each part of a line.
+/// Use it before `find_sensitive`, so that only the sensitive part of a line is hidden.
+pub fn ocr_detail(path: str) needs { Native } fails { ShareError } { start_vision(path, 2)? }
+
+/// Reads QR codes and barcodes. Posts `ocr.codes` with the same format as `ocr.boxes`.
+pub fn read_codes(path: str) needs { Native } fails { ShareError } { start_vision(path, 3)? }
+
+priv fn start_vision(path: str, kind: i32) needs { Native } fails { ShareError } {
+    check_path("ocr", path)?
+    let _ = checked("ocr", Native.recognize(path, kind))?
+}
+
+/// Splits an `ocr.done` payload into the path and the text.
+pub fn parse_ocr(payload: str) -> (str, str) {
+    let at = payload.find("\t") ?? payload.len()
+    if at == payload.len() { return (payload.clone(), "") }
+    (payload[0..at].clone(), unescape(payload[at + 1..payload.len()]))
+}
+
+/// Reads an `ocr.boxes`, `ocr.codes` or `ocr.detail` payload. Fields that are not correct are left out.
+pub fn parse_boxes(payload: str) -> OcrResult {
+    let fields = payload.split("\t")
+    let boxes: Vec<OcrBox> = []
+    for i in 1..fields.len() {
+        if parse_box(fields[i]) is .Some(b) { boxes.push(b.clone()) }
+    }
+    OcrResult { path: fields[0].clone(), boxes }
+}
+
+// `x,y,w,h,text`, or with spans `x,y,w,h;start:end:x:y:w:h;..,text`.
+priv fn parse_box(field: str) -> Option<OcrBox> {
+    let commas: Vec<u64> = []
+    let from: u64 = 0
+    while commas.len() < 4 {
+        let at = field.find_from(",", from) ?? field.len()
+        if at == field.len() { return .None }
+        commas.push(at)
+        from = at + 1
+    }
+    let tail = field[commas[2] + 1..commas[3]].clone().split(";")
+    let head = [
+        field[0..commas[0]].clone(), field[commas[0] + 1..commas[1]].clone(),
+        field[commas[1] + 1..commas[2]].clone(), tail[0].clone(),
+    ]
+    let .Some(rect) = parse_rect(head) else { return .None }
+    let text = unescape(field[commas[3] + 1..field.len()])
+    let spans: Vec<Span> = []
+    for i in 1..tail.len() {
+        let p = tail[i].split(":")
+        if p.len() != 6 { continue }
+        let start = std.num.parse_u64(p[0]) ?? 0
+        let end = std.num.parse_u64(p[1]) ?? 0
+        if start >= end || end > text.len() { continue }
+        if parse_rect(p[2..6]) is .Some(r) { spans.push(Span { start, end, rect: r }) }
+    }
+    .Some(OcrBox { rect, text, spans })
+}
+
+priv fn parse_rect(p: [str]) -> Option<Rect> {
+    let v: Vec<f64> = []
+    for s in p {
+        let n = std.num.parse_f64(s) ?? std.f64.NAN
+        if !std.f64.is_finite(n) { return .None }
+        v.push(n)
+    }
+    .Some(Rect { x: v[0], y: v[1], w: v[2], h: v[3] })
+}

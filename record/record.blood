@@ -1,0 +1,169 @@
+namespace record
+
+/// The numbers of `Options` in the layout that `csrc/bs_record.h` declares.
+@repr(C)
+pub struct RawOptions {
+    kind: i64, id: i64, x: f64, y: f64, w: f64, h: f64
+    fps: i64, hevc: i64, quality: i64, retina: i64, cursor: i64
+    system_audio: i64, microphone: i64, hide_app: i64, controls: i64
+    cam_on: i64, cam_corner: i64, cam_shape: i64, cam_size: f64, cam_margin: f64
+    cam_border: f64, cam_border_color: i64, cam_mirror: i64, cam_preview: i64
+    halo: i64, halo_color: i64, halo_radius: f64
+    clicks: i64, left_color: i64, right_color: i64, ripple_radius: f64, ripple_ms: i64, keys: i64
+}
+
+/// The native recorder and exporter. Provide it once, in `main` or a test.
+pub extern service Recorder {
+    fn start(o: RawOptions, path: [u8], cam: [u8], mic: [u8]) -> i32 = "bs_record_start";
+    fn stop() -> i32 = "bs_record_stop";
+    fn pause(on: i32) -> i32 = "bs_record_pause";
+    fn state() -> i32 = "bs_record_state";
+    fn elapsed_ms() -> i64 = "bs_record_elapsed_ms";
+    fn set_webcam(o: RawOptions) -> i32 = "bs_record_set_webcam";
+    fn preview(o: RawOptions, cam: [u8]) -> i32 = "bs_record_preview";
+    fn preview_off() = "bs_record_preview_off";
+    fn access(kind: i32) -> i32 = "bs_record_access";
+    fn request_access(kind: i32) -> i32 = "bs_record_request_access";
+    fn devices(kind: i32, mut buf: [u8]) -> i64 = "bs_record_devices";
+    fn last_error(mut buf: [u8]) -> i64 = "bs_record_last_error";
+    fn probe(path: [u8], mut out: [f64]) -> i32 = "bs_record_probe";
+    fn export_gif(path: [u8], out: [u8], times: [f64], delays: [u32], max_width: u32, loops: u32) -> i32 = "bs_record_export_gif";
+    fn trim(path: [u8], out: [u8], start: f64, end: f64) -> i32 = "bs_record_trim";
+    fn cancel_export() -> i32 = "bs_record_cancel_export";
+    fn poster(path: [u8], out: [u8], at: f64, max_width: u32) -> i32 = "bs_record_poster";
+}
+
+@derive(Copy, Eq, Show) pub enum State { Idle, Starting, Recording, Paused, Finishing }
+@derive(Copy, Eq, Show) pub enum Permission { Screen, Microphone, Camera }
+@derive(Copy, Eq, Show) pub enum Access { Granted, NotAsked, Denied }
+
+/// A camera or a microphone.
+pub struct Device { pub id: str, pub name: str }
+
+/// Facts about a video file.
+@derive(Copy, Show) pub struct Info { pub duration: f64, pub w: u32, pub h: u32, pub fps: f64, pub audio_tracks: u32 }
+
+priv fn flag(b: bool) -> i64 { if b { 1 } else { 0 } }
+
+priv fn corner_code(c: Corner) -> i64 { match c { .TopLeft => 0, .TopRight => 1, .BottomLeft => 2, .BottomRight => 3 } }
+
+pub fn raw_options(o: Options) -> RawOptions {
+    let r = RawOptions {
+        kind: 0, id: 0, x: 0.0, y: 0.0, w: 0.0, h: 0.0
+        fps: o.fps.to_i64(), hevc: flag(o.codec == .Hevc), quality: o.quality.to_i64(), retina: flag(o.retina), cursor: flag(o.cursor)
+        system_audio: flag(o.system_audio), microphone: flag(o.microphone), hide_app: flag(o.hide_app), controls: flag(o.controls)
+        cam_on: flag(o.webcam.on), cam_corner: corner_code(o.webcam.corner), cam_shape: flag(o.webcam.shape == .Rounded)
+        cam_size: o.webcam.size, cam_margin: o.webcam.margin, cam_border: o.webcam.border
+        cam_border_color: o.webcam.border_color.to_i64(), cam_mirror: flag(o.webcam.mirror), cam_preview: flag(o.webcam.preview)
+        halo: flag(o.effects.halo), halo_color: o.effects.halo_color.to_i64(), halo_radius: o.effects.halo_radius
+        clicks: flag(o.effects.clicks), left_color: o.effects.left_color.to_i64(), right_color: o.effects.right_color.to_i64()
+        ripple_radius: o.effects.ripple_radius, ripple_ms: o.effects.ripple_ms.to_i64(), keys: flag(o.effects.keys)
+    }
+    match o.target {
+        .Display { id } => { r.id = id.to_i64() }
+        .Window { id } => { r.kind = 1; r.id = id.to_i64() }
+        .Area { x, y, w, h } => { r.kind = 2; r.x = x; r.y = y; r.w = w; r.h = h }
+    }
+    r
+}
+
+priv fn native_error() -> RecordError needs { Recorder } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = std.num.clamp(Recorder.last_error(mut buf), 0, 1024).to_u64()
+    RecordError { message: std.text.from_utf8_lossy(buf.view_of()[0..n]) }
+}
+
+priv fn checked(code: i32) -> () needs { Recorder } fails { RecordError } {
+    if code != 0 { fail native_error() }
+}
+
+/// Starts a recording. Call it on the main thread. Then `record.started` or `record.error` comes.
+pub fn start(o: Options) -> () needs { Recorder } fails { RecordError } {
+    check_options(o)?
+    checked(Recorder.start(raw_options(o), o.path, o.webcam.device, o.mic_device))?
+}
+
+/// Stops and completes the file. Then `record.done` or `record.error` comes.
+pub fn stop() -> () needs { Recorder } fails { RecordError } { checked(Recorder.stop())? }
+
+/// Pauses or continues. The video has no gap. Then `record.paused` comes with 1 or 0.
+pub fn pause(on: bool) -> () needs { Recorder } fails { RecordError } { checked(Recorder.pause(if on { 1 } else { 0 }))? }
+
+pub fn state() -> State needs { Recorder } {
+    match Recorder.state() { 1 => .Starting, 2 => .Recording, 3 => .Paused, 4 => .Finishing, _ => .Idle }
+}
+
+/// The length of the video until now, without pauses.
+pub fn elapsed_ms() -> u64 needs { Recorder } { std.num.max(Recorder.elapsed_ms(), 0).to_u64() }
+
+/// Changes the corner, shape, size, border and mirror of the camera picture during a recording.
+pub fn set_webcam(w: Webcam) -> () needs { Recorder } fails { RecordError } {
+    check_webcam(w)?
+    checked(Recorder.set_webcam(raw_options(Options { webcam: w.clone() })))?
+}
+
+/// Turns on the camera and shows its picture for `o.target` before a recording starts.
+pub fn show_preview(o: Options) -> () needs { Recorder } fails { RecordError } {
+    check_webcam(o.webcam)?
+    checked(Recorder.preview(raw_options(o), o.webcam.device))?
+}
+
+/// Hides the camera picture. The camera stops if no recording uses it.
+pub fn hide_preview() needs { Recorder } { Recorder.preview_off() }
+
+priv fn permission_code(p: Permission) -> i32 { match p { .Screen => 0, .Microphone => 1, .Camera => 2 } }
+
+/// Reads a permission. It never asks the user.
+pub fn access(p: Permission) -> Access needs { Recorder } {
+    match Recorder.access(permission_code(p)) { 1 => .Granted, 0 => .NotAsked, _ => .Denied }
+}
+
+/// Asks the user. Then `record.access` comes with the permission name and 1 or 0.
+pub fn request_access(p: Permission) -> () needs { Recorder } fails { RecordError } { checked(Recorder.request_access(permission_code(p)))? }
+
+priv fn devices(kind: i32) -> Vec<Device> needs { Recorder } {
+    let buf: Vec<u8> = Vec.filled(16384, 0u8)
+    let n = std.num.clamp(Recorder.devices(kind, mut buf), 0, 16384).to_u64()
+    parse_devices(std.text.from_utf8_lossy(buf.view_of()[0..n]))
+}
+
+pub fn parse_devices(text: str) -> Vec<Device> {
+    let out: Vec<Device> = []
+    for line in text.lines() {
+        let at = line.find("\t") ?? line.len()
+        if at < line.len() { out.push(Device { id: line[0..at].clone(), name: line[at + 1..line.len()].clone() }) }
+    }
+    out
+}
+
+pub fn cameras() -> Vec<Device> needs { Recorder } { devices(2) }
+pub fn microphones() -> Vec<Device> needs { Recorder } { devices(1) }
+
+/// Reads the size and duration of a video file.
+pub fn probe(path: str) -> Info needs { Recorder } fails { RecordError } {
+    let v: Vec<f64> = Vec.filled(5, 0.0)
+    checked(Recorder.probe(path, mut v))?
+    Info { duration: v[0], w: v[1].to_u32(), h: v[2].to_u32(), fps: v[3], audio_tracks: v[4].to_u32() }
+}
+
+/// Writes an animated GIF in the background: `gif.progress`, then `gif.done` or `gif.error`.
+pub fn export_gif(path: str, out: str, o: GifOptions) -> () needs { Recorder } fails { RecordError } {
+    let frames = gif_frames(probe(path)?.duration, o)?
+    let times = [f.at for f in frames]
+    let delays = [f.delay_cs for f in frames]
+    checked(Recorder.export_gif(path, out, times, delays, o.max_width, o.loops))?
+}
+
+/// Writes a part of a video to a new `.mp4`: `trim.done` (path, duration ms) or `trim.error`.
+pub fn trim(path: str, out: str, start: f64, end: f64) -> () needs { Recorder } fails { RecordError } {
+    let range = trim_range(probe(path)?.duration, start, end)?
+    checked(Recorder.trim(path, out, range.0, range.1))?
+}
+
+/// Stops the GIF export or the trim. Its error event comes with the message `cancelled`.
+pub fn cancel_export() -> () needs { Recorder } fails { RecordError } { checked(Recorder.cancel_export())? }
+
+/// Saves one frame of a video as a PNG. A `max_width` of 0 keeps the size.
+pub fn poster(path: str, out: str, at: f64, max_width: u32) -> () needs { Recorder } fails { RecordError } {
+    checked(Recorder.poster(path, out, at, max_width))?
+}

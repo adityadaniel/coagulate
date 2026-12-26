@@ -1,0 +1,622 @@
+namespace annotate
+
+priv const MAX_UNDO: u64 = 200
+
+/// The part of a document that undo restores.
+@derive(Eq)
+priv struct Content {
+    layers: Vec<Layer>
+    crop: Option<Rect>
+    hide_all: bool
+    step_start: u64
+}
+
+@derive(Copy)
+priv enum DragKind { Draw { tool: Tool, id: u64 }, Move, Resize { id: u64, handle: Handle }, Marquee, CropNew, CropMove, CropResize { handle: Handle } }
+
+priv struct Drag { kind: DragKind, start: Point, last: Point, before: Content, picked: Vec<u64> }
+
+priv struct TextEdit { id: u64, before: Content, created: bool }
+
+/// The annotations of one image. All positions are image pixels.
+pub struct Document {
+    pub w: f64
+    pub h: f64
+    /// The style for new layers, except the highlighter color.
+    pub style: Style
+    pub highlight_color: u32
+    /// The emoji for new emoji layers.
+    pub emoji: str
+    /// Changes each time the picture changes. Use it to know when to paint again.
+    pub revision: u64
+    priv now: Content
+    priv past: Vec<Content>
+    priv future: Vec<Content>
+    priv selected: Vec<u64>
+    priv next_id: u64
+    priv drag: Option<Drag>
+    priv edit: Option<TextEdit>
+    priv group: Option<Content>
+    priv live: str
+    priv detected: Vec<Rect>
+}
+
+pub fn Document.new(w: f64, h: f64) -> Document {
+    Document {
+        w, h, style: Style.default(), highlight_color: 0xFFE14D, emoji: "🙂", revision: 0
+        now: Content { layers: [], crop: .None, hide_all: false, step_start: 1 }
+        past: [], future: [], selected: [], next_id: 1, drag: .None, edit: .None, group: .None, live: "", detected: []
+    }
+}
+
+// Read access
+
+/// The layers, bottom first.
+pub fn Document.layers(d: Document) -> [Layer] { d.now.layers.view_of() }
+
+priv fn index_of(d: Document, id: u64) -> Option<u64> { d.now.layers.find_index { l => l.id == id } }
+
+pub fn Document.layer(d: Document, id: u64) -> Option<Layer> {
+    let .Some(i) = index_of(d, id) else { return .None }
+    .Some(d.now.layers[i].clone())
+}
+
+/// The ids of the selected layers.
+pub fn Document.selection(d: Document) -> [u64] { d.selected.view_of() }
+
+/// The crop, in whole pixels, or `.None` for the full image.
+pub fn Document.crop(d: Document) -> Option<Rect> { d.now.crop }
+
+/// The part of the image to export: the crop, or the full image.
+pub fn Document.export_rect(d: Document) -> Rect { d.now.crop ?? Rect { x: 0.0, y: 0.0, w: d.w, h: d.h } }
+
+pub fn Document.is_visible(d: Document, l: Layer) -> bool { !d.now.hide_all && !l.hidden }
+
+/// Did `set_all_hidden` hide the layers?
+pub fn Document.all_hidden(d: Document) -> bool { d.now.hide_all }
+
+/// The number on a step badge: its place in the order in which the badges were made.
+pub fn Document.step_number(d: Document, id: u64) -> Option<u64> {
+    let n = d.now.step_start
+    let found = false
+    for l in d.now.layers {
+        if l.shape is .Step { .. } {
+            if l.id == id { found = true }
+            if l.id < id { n = n + 1 }
+        }
+    }
+    if found { .Some(n) } else { .None }
+}
+
+/// The number of the first step badge.
+pub fn Document.step_start(d: Document) -> u64 { d.now.step_start }
+
+/// The topmost visible layer at `p`. A painted part wins over the empty inside of a box.
+pub fn Document.hit_test(d: Document, p: Point, tolerance: f64) -> Option<u64> {
+    for inside in [false, true] {
+        for back in 0..d.now.layers.len() {
+            let i = d.now.layers.len() - 1 - back
+            if d.is_visible(d.now.layers[i]) && d.now.layers[i].hits(p, tolerance, inside) { return .Some(d.now.layers[i].id) }
+        }
+    }
+    .None
+}
+
+/// The nearest handle in `handles` that is at most `tolerance` from `p` on each axis.
+priv fn nearest_handle(handles: Vec<HandlePoint>, p: Point, tolerance: f64) -> Option<Handle> {
+    let best: Option<Handle> = .None
+    let reach = std.f64.INFINITY
+    for h in handles {
+        let far = std.f64.max((h.at.x - p.x).abs(), (h.at.y - p.y).abs())
+        if far <= tolerance && far < reach {
+            reach = far
+            best = .Some(h.handle)
+        }
+    }
+    best
+}
+
+/// The handle of the selected layer at `p`.
+pub fn Document.handle_at(d: Document, p: Point, tolerance: f64) -> Option<Handle> {
+    nearest_handle(d.overlay().handles, p, tolerance)
+}
+
+/// The eight handles of the crop, or none without a crop.
+pub fn Document.crop_handles(d: Document) -> Vec<HandlePoint> {
+    let .Some(r) = d.now.crop else { return [] }
+    rect_handles(r)
+}
+
+// Undo
+
+/// Ends one change. `before` is the content before it. Returns false when nothing changed.
+priv fn commit(mut d: Document, move before: Content) -> bool {
+    d.live = ""
+    if before == d.now { return false }
+    d.revision = d.revision + 1
+    if d.edit.is_some() || d.group.is_some() { return true }
+    d.past.push(move before)
+    d.future.clear()
+    if d.past.len() > MAX_UNDO { let _ = d.past.try_remove(0) }
+    true
+}
+
+priv fn keep_valid_selection(mut d: Document) {
+    let ids = [l.id for l in d.now.layers]
+    d.selected.retain { id => ids.contains(id) }
+}
+
+priv fn restore(mut d: Document, move c: Content) {
+    d.now = move c
+    d.revision = d.revision + 1
+    d.live = ""
+    keep_valid_selection(mut d)
+}
+
+/// Ends open work before a change: a gesture is cancelled and a text edit is kept. A group stays open.
+priv fn settle(mut d: Document) {
+    d.cancel()
+    let _ = d.finish_text_edit()
+}
+
+pub fn Document.can_undo(d: Document) -> bool { d.past.len() > 0 || d.edit.is_some() || d.group.is_some() }
+pub fn Document.can_redo(d: Document) -> bool { d.future.len() > 0 }
+
+/// Goes back one step. An active gesture, or a new text that is still empty, is only cancelled. Returns false when there is no step.
+pub fn Document.undo(mut d: Document) -> bool {
+    if d.drag.is_some() {
+        d.cancel()
+        return true
+    }
+    let empty_new = if d.edit is .Some(e) { e.created && d.text_of(e.id).trim().is_empty() } else { false }
+    settle(mut d)
+    if empty_new { return true }
+    let _ = d.end_group()
+    if d.past.len() == 0 { return false }
+    let .Some(c) = d.past.try_remove(d.past.len() - 1) else { return false }
+    d.future.push(d.now.clone())
+    restore(mut d, move c)
+    true
+}
+
+pub fn Document.redo(mut d: Document) -> bool {
+    settle(mut d)
+    let _ = d.end_group()
+    if d.future.len() == 0 { return false }
+    let .Some(c) = d.future.try_remove(d.future.len() - 1) else { return false }
+    d.past.push(d.now.clone())
+    restore(mut d, move c)
+    true
+}
+
+/// Starts a group: all changes until `end_group` are one undo step. A second start has no effect.
+pub fn Document.begin_group(mut d: Document) {
+    let _ = d.finish_text_edit()
+    if d.group.is_none() { d.group = .Some(d.now.clone()) }
+}
+
+/// Ends the group. Returns true when it changed the document.
+pub fn Document.end_group(mut d: Document) -> bool {
+    let .Some(before) = std.mem.replace(mut d.group, .None) else { return false }
+    commit(mut d, move before)
+}
+
+/// Ends a series of `restyle_live` calls, so that the next one is a new undo step.
+pub fn Document.end_live(mut d: Document) { d.live = "" }
+
+// Selection
+
+/// Selects one layer. Returns false when the id is unknown.
+pub fn Document.select(mut d: Document, id: u64) -> bool { d.select_many([id]) == 1 }
+
+/// Selects the known layers in `ids` and returns their count.
+pub fn Document.select_many(mut d: Document, ids: [u64]) -> u64 {
+    let _ = d.finish_text_edit()
+    let picked: Vec<u64> = []
+    for id in ids { if index_of(d, id).is_some() && !picked.contains(id) { picked.push(id) } }
+    d.selected = move picked
+    d.live = ""
+    d.selected.len()
+}
+
+/// Selects all visible layers.
+pub fn Document.select_all(mut d: Document) -> u64 {
+    let ids = [l.id for l in d.now.layers if d.is_visible(l)]
+    d.select_many(ids)
+}
+
+pub fn Document.clear_selection(mut d: Document) { let _ = d.select_many([]) }
+
+// Changes to the selection. Each call that changes something is one undo step and returns true.
+
+pub fn Document.move_selection(mut d: Document, dx: f64, dy: f64) -> bool {
+    if !dx.is_finite() || !dy.is_finite() { return false }
+    settle(mut d)
+    let before = d.now.clone()
+    for i in 0..d.now.layers.len() {
+        if d.selected.contains(d.now.layers[i].id) { d.now.layers[i].shape = before.layers[i].shape.moved(dx, dy) }
+    }
+    commit(mut d, move before)
+}
+
+/// Makes one layer fit in `to`.
+pub fn Document.resize(mut d: Document, id: u64, to: Rect) -> bool {
+    if !box_ok(to) { return false }
+    settle(mut d)
+    let .Some(i) = index_of(d, id) else { return false }
+    let before = d.now.clone()
+    d.now.layers[i] = before.layers[i].fit(to)
+    commit(mut d, move before)
+}
+
+pub fn Document.delete_selection(mut d: Document) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    let ids = d.selected.clone()
+    d.now.layers.retain { l => !ids.contains(l.id) }
+    d.selected.clear()
+    commit(mut d, move before)
+}
+
+pub fn Document.delete(mut d: Document, id: u64) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    d.now.layers.retain { l => l.id != id }
+    keep_valid_selection(mut d)
+    commit(mut d, move before)
+}
+
+/// Copies the selection, 12 pixels down and right, and selects the copies.
+pub fn Document.duplicate_selection(mut d: Document) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    let copies: Vec<u64> = []
+    for l in before.layers {
+        if !d.selected.contains(l.id) { continue }
+        let id = d.next_id
+        d.next_id = id + 1
+        copies.push(id)
+        d.now.layers.push(Layer { id, shape: l.shape.moved(12.0, 12.0), style: l.style, hidden: l.hidden })
+    }
+    if copies.len() == 0 { return false }
+    d.selected = move copies
+    commit(mut d, move before)
+}
+
+/// Moves the selection one place up. Selected layers keep their order.
+pub fn Document.bring_forward(mut d: Document) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    for back in 1..d.now.layers.len() {
+        let i = d.now.layers.len() - 1 - back
+        if d.selected.contains(d.now.layers[i].id) && !d.selected.contains(d.now.layers[i + 1].id) { d.now.layers.swap(i, i + 1) }
+    }
+    commit(mut d, move before)
+}
+
+/// Moves the selection one place down. Selected layers keep their order.
+pub fn Document.send_backward(mut d: Document) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    for i in 1..d.now.layers.len() {
+        if d.selected.contains(d.now.layers[i].id) && !d.selected.contains(d.now.layers[i - 1].id) { d.now.layers.swap(i, i - 1) }
+    }
+    commit(mut d, move before)
+}
+
+pub fn Document.bring_to_front(mut d: Document) -> bool { restack(mut d, true) }
+
+pub fn Document.send_to_back(mut d: Document) -> bool { restack(mut d, false) }
+
+priv fn restack(mut d: Document, front: bool) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    let picked = [l.clone() for l in before.layers if d.selected.contains(l.id)]
+    let rest = [l.clone() for l in before.layers if !d.selected.contains(l.id)]
+    if front {
+        rest.append_move(move picked)
+        d.now.layers = move rest
+    } else {
+        picked.append_move(move rest)
+        d.now.layers = move picked
+    }
+    commit(mut d, move before)
+}
+
+// Style
+
+priv fn Shape.uses_highlight_color(s: Shape) -> bool { s is .Highlight { .. } }
+
+/// Changes the style that new layers of `tool` get. Not an undo step.
+pub fn Document.set_default(mut d: Document, tool: Tool, change: StyleChange) {
+    if tool is .Highlight && change is .Color { .. } {
+        d.highlight_color = d.style.with(change).color
+        return
+    }
+    d.style = d.style.with(change)
+}
+
+/// The style that a new layer of `tool` gets.
+pub fn Document.default_style(d: Document, tool: Tool) -> Style {
+    if tool is .Highlight { return Style { color: d.highlight_color, ..d.style } }
+    d.style
+}
+
+/// Changes the selected layers and the default for the next layer. One undo step.
+/// Returns false when no layer changed; the default changes in all cases.
+pub fn Document.restyle(mut d: Document, change: StyleChange) -> bool {
+    d.cancel()
+    let before = d.now.clone()
+    restyle_selection(mut d, change)
+    commit(mut d, move before)
+}
+
+/// The same for a slider: calls in a row for one selection and one property are one undo step.
+/// Call `end_live` when the user releases the slider.
+pub fn Document.restyle_live(mut d: Document, change: StyleChange) -> bool {
+    let property = match change {
+        .Color { .. } => "color", .Width { .. } => "width", .Opacity { .. } => "opacity",
+        .FontSize { .. } => "font", .TextBg { .. } => "bg", .Fill { .. } => "fill",
+    }
+    if d.live == property {
+        let revision = d.revision
+        let before = d.now.clone()
+        restyle_selection(mut d, change)
+        if before == d.now { return false }
+        d.revision = revision + 1
+        return true
+    }
+    let changed = d.restyle(change)
+    if changed { d.live = property.clone() }
+    changed
+}
+
+priv fn restyle_selection(mut d: Document, change: StyleChange) {
+    let other = d.selected.len() == 0
+    let highlight = false
+    for i in 0..d.now.layers.len() {
+        if !d.selected.contains(d.now.layers[i].id) { continue }
+        if d.now.layers[i].shape.uses_highlight_color() { highlight = true } else { other = true }
+        let was = d.now.layers[i].style
+        let style = was.with(change)
+        d.now.layers[i].style = style
+        let shape = d.now.layers[i].shape.clone()
+        if shape is .Text { rect, text } {
+            // The box grows with the font, so a measured size stays right.
+            let k = style.font_size / was.font_size
+            d.now.layers[i].shape = .Text { rect: Rect { x: rect.x, y: rect.y, w: rect.w * k, h: rect.h * k }, text: text.clone() }
+        }
+    }
+    if highlight { d.set_default(.Highlight, change) }
+    if other { d.set_default(.Rect, change) }
+}
+
+/// The style to show in the controls: the first selected layer, or the default for `tool`.
+pub fn Document.shown_style(d: Document, tool: Tool) -> Style {
+    for l in d.now.layers { if d.selected.contains(l.id) { return l.style } }
+    d.default_style(tool)
+}
+
+/// Changes the zoom of a magnifier, 1.25 to 8.
+pub fn Document.set_zoom(mut d: Document, id: u64, zoom: f64) -> bool {
+    settle(mut d)
+    let .Some(i) = index_of(d, id) else { return false }
+    let before = d.now.clone()
+    if before.layers[i].shape is .Magnifier { source, radius, lens, zoom: old } {
+        d.now.layers[i].shape = .Magnifier { source, radius, lens, zoom: limit(zoom, 1.25, 8.0, old) }
+    }
+    commit(mut d, move before)
+}
+
+/// Changes the corner radius of a rounded rectangle.
+pub fn Document.set_corner_radius(mut d: Document, id: u64, radius: f64) -> bool {
+    settle(mut d)
+    let .Some(i) = index_of(d, id) else { return false }
+    let before = d.now.clone()
+    if before.layers[i].shape is .RoundRect { rect, radius: old } {
+        d.now.layers[i].shape = .RoundRect { rect, radius: limit(radius, 0.0, 1000.0, old) }
+    }
+    commit(mut d, move before)
+}
+
+/// Changes the emoji for new layers and in the selected emoji layers.
+pub fn Document.set_emoji(mut d: Document, text: str) -> bool {
+    if text.is_empty() { return false }
+    settle(mut d)
+    d.emoji = text.clone()
+    let before = d.now.clone()
+    for i in 0..before.layers.len() {
+        if !d.selected.contains(before.layers[i].id) { continue }
+        if before.layers[i].shape is .Emoji { rect, .. } { d.now.layers[i].shape = .Emoji { rect, text: text.clone() } }
+    }
+    commit(mut d, move before)
+}
+
+/// Sets the number of the first step badge.
+pub fn Document.set_step_start(mut d: Document, n: u64) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    d.now.step_start = std.num.min(n, 1_000_000)
+    commit(mut d, move before)
+}
+
+// Visibility
+
+/// Hides or shows one layer. When all layers are hidden, to show one shows only that one.
+pub fn Document.set_hidden(mut d: Document, id: u64, hidden: bool) -> bool {
+    settle(mut d)
+    let .Some(i) = index_of(d, id) else { return false }
+    let before = d.now.clone()
+    if d.now.hide_all && !hidden {
+        d.now.hide_all = false
+        for l in mut d.now.layers { l.hidden = true }
+    }
+    d.now.layers[i].hidden = hidden
+    commit(mut d, move before)
+}
+
+/// Hides or shows all layers. The hidden flag of each layer stays, so to show all again gives the
+/// same picture. A new layer turns this off.
+pub fn Document.set_all_hidden(mut d: Document, hidden: bool) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    d.now.hide_all = hidden
+    commit(mut d, move before)
+}
+
+// Text
+
+/// Starts to edit a text layer. All changes until `finish_text_edit` are one undo step.
+pub fn Document.start_text_edit(mut d: Document, id: u64) -> bool {
+    settle(mut d)
+    let .Some(i) = index_of(d, id) else { return false }
+    if !(d.now.layers[i].shape is .Text { .. }) { return false }
+    d.selected = [id]
+    d.edit = .Some(TextEdit { id, before: d.now.clone(), created: false })
+    true
+}
+
+/// The layer in edit, or `.None`.
+pub fn Document.editing_text(d: Document) -> Option<u64> {
+    if d.edit is .Some(e) { return .Some(e.id) }
+    .None
+}
+
+/// Ends the text edit. A layer without text is removed. Returns true when the document changed.
+pub fn Document.finish_text_edit(mut d: Document) -> bool {
+    let .Some(e) = std.mem.replace(mut d.edit, .None) else { return false }
+    let TextEdit { id, before, created } = move e
+    if d.text_of(id).trim().is_empty() {
+        if created {
+            restore(mut d, move before)
+            return false
+        }
+        d.now.layers.retain { l => l.id != id }
+        keep_valid_selection(mut d)
+    }
+    commit(mut d, move before)
+}
+
+priv fn Document.text_of(d: Document, id: u64) -> str {
+    let .Some(i) = index_of(d, id) else { return "" }
+    if d.now.layers[i].shape is .Text { text, .. } { return text.clone() }
+    ""
+}
+
+/// Changes the text of a text layer. Outside a text edit it is one undo step, and an empty text
+/// removes the layer. The box gets an estimated size: call `set_text_size` with the real one.
+pub fn Document.set_text(mut d: Document, id: u64, text: str) -> bool {
+    if d.editing_text() != Option.Some(id) { settle(mut d) }
+    let .Some(i) = index_of(d, id) else { return false }
+    let before = d.now.clone()
+    let .Text { rect, text: old } = before.layers[i].shape else { return false }
+    if old == text { return false }
+    let size = estimate_text(text, d.now.layers[i].style.font_size)
+    d.now.layers[i].shape = .Text { rect: Rect { x: rect.x, y: rect.y, w: size.w, h: size.h }, text: text.clone() }
+    if d.edit.is_none() && text.trim().is_empty() {
+        d.now.layers.retain { l => l.id != id }
+        keep_valid_selection(mut d)
+    }
+    commit(mut d, move before)
+}
+
+/// Sets the measured size of a text, without the padding. Not an undo step.
+pub fn Document.set_text_size(mut d: Document, id: u64, w: f64, h: f64) -> bool {
+    if !(w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0) { return false }
+    let .Some(i) = index_of(d, id) else { return false }
+    let shape = d.now.layers[i].shape.clone()
+    let .Text { rect, text } = shape else { return false }
+    let pad = text_padding(d.now.layers[i].style.font_size)
+    let r = Rect { x: rect.x, y: rect.y, w: w + 2.0 * pad, h: h + 2.0 * pad }
+    if r == rect { return false }
+    d.now.layers[i].shape = .Text { rect: r, text: text.clone() }
+    d.revision = d.revision + 1
+    true
+}
+
+// Smart tools
+
+/// The rectangles that the highlighter snaps to. They are not saved.
+pub fn Document.set_detected(mut d: Document, rects: [Rect]) {
+    d.detected = [r for r in rects if box_ok(r) && r.area() > 0.0]
+}
+
+/// The smallest detected rectangle that contains `p`: what a click of the highlighter covers.
+pub fn Document.snap_rect(d: Document, p: Point) -> Option<Rect> {
+    let best: Option<Rect> = .None
+    let area = std.f64.INFINITY
+    for r in d.detected {
+        if r.contains(p) && r.area() < area {
+            area = r.area()
+            best = .Some(r)
+        }
+    }
+    best
+}
+
+/// The detected rectangle that covers almost the same area as `drawn`.
+priv fn snap_drawn(d: Document, drawn: Rect) -> Option<Rect> {
+    let best: Option<Rect> = .None
+    let score = 0.5
+    for r in d.detected {
+        let .Some(both) = r.intersect(drawn) else { continue }
+        let match_part = both.area() / (r.area() + drawn.area() - both.area())
+        if match_part > score {
+            score = match_part
+            best = .Some(r)
+        }
+    }
+    best
+}
+
+/// Blurs all `rects` in one undo step and returns the number of new layers.
+///
+/// The blurs go below all other layers: a magnifier can then not show the hidden text, and other
+/// annotations stay sharp. Parts outside the image are cut off. The blur is strong enough for the height.
+pub fn Document.add_blurs(mut d: Document, rects: [Rect]) -> u64 {
+    settle(mut d)
+    let before = d.now.clone()
+    let added: Vec<Layer> = []
+    for r in rects {
+        if !box_ok(r) { continue }
+        let .Some(rect) = r.intersect(Rect { x: 0.0, y: 0.0, w: d.w, h: d.h }) else { continue }
+        let strong = std.f64.max(d.style.width, rect.h / 4.0)
+        let style = Style { opacity: 1.0, ..d.style.with(.Width { px: strong }) }
+        added.push(Layer { id: d.next_id, shape: .Blur { rect }, style, hidden: false })
+        d.next_id = d.next_id + 1
+    }
+    let n = added.len()
+    if n == 0 { return 0 }
+    added.append_move(std.mem.replace(mut d.now.layers, []))
+    d.now.layers = move added
+    d.now.hide_all = false
+    let _ = commit(mut d, move before)
+    n
+}
+
+// Crop
+
+/// Whole pixels in the image, or `.None` when nothing is left.
+priv fn clean_crop(d: Document, r: Rect) -> Option<Rect> {
+    if !box_ok(r) { return .None }
+    let x = std.f64.clamp(r.x.round(), 0.0, d.w)
+    let y = std.f64.clamp(r.y.round(), 0.0, d.h)
+    let right = std.f64.clamp(r.right().round(), 0.0, d.w)
+    let bottom = std.f64.clamp(r.bottom().round(), 0.0, d.h)
+    if right - x < 1.0 || bottom - y < 1.0 { return .None }
+    .Some(Rect { x, y, w: right - x, h: bottom - y })
+}
+
+/// Sets or removes the crop. The rectangle goes to whole pixels in the image. A crop of the full
+/// image is no crop. Returns false when nothing changed or nothing is left of the rectangle.
+pub fn Document.set_crop(mut d: Document, crop: Option<Rect>) -> bool {
+    settle(mut d)
+    let before = d.now.clone()
+    if crop is .Some(r) {
+        let .Some(c) = clean_crop(d, r) else { return false }
+        d.now.crop = if c.w == d.w && c.h == d.h { .None } else { .Some(c) }
+    } else {
+        d.now.crop = .None
+    }
+    commit(mut d, move before)
+}

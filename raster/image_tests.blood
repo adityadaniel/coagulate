@@ -1,0 +1,232 @@
+namespace raster
+
+/// A new empty folder. The test deletes it at its end.
+priv fn folder() -> str needs { std.sys.Env, std.sys.Fs } fails { std.sys.IoError } {
+    std.r#test.TempDir.keep(std.r#test.TempDir.with_prefix("raster")?)
+}
+
+/// A picture with a different colour in almost every pixel.
+priv fn pattern(w: u64, h: u64) -> Image {
+    let img = Image.filled(w, h, 0, 255u8)
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x) * 4
+            img.rgba[i] = (x * 255 / w).to_u8()
+            img.rgba[i + 1] = (y * 255 / h).to_u8()
+            img.rgba[i + 2] = ((x * 7 + y * 13) % 256).to_u8()
+        }
+    }
+    img
+}
+
+/// The largest difference in one channel.
+priv fn worst(a: Image, b: Image) -> i32 {
+    if a.w != b.w || a.h != b.h { return 999 }
+    let top: i32 = 0
+    for i in 0..a.rgba.len() { top = std.num.max(top, gap(a.rgba[i].to_i32(), b.rgba[i].to_i32())) }
+    top
+}
+
+priv fn near_px(got: u32, want: u32, by: i32) -> bool {
+    for k in 0..4u32 {
+        if gap(((got >> (k * 8)) & 255).to_i32(), ((want >> (k * 8)) & 255).to_i32()) > by { return false }
+    }
+    true
+}
+
+/// Four flat quarters: red, green / blue, white.
+priv fn quarters(w: u64, h: u64) -> Image {
+    let img = Image.filled(w, h, 0xFFFFFF, 255u8)
+    let inks: [u32; 4] = [0xFF0000, 0x00FF00, 0x0000FF, 0xFFFFFF]
+    for y in 0..h {
+        for x in 0..w {
+            let c = inks[(if y >= h / 2 { 2 } else { 0 }) + (if x >= w / 2 { 1 } else { 0 })]
+            let i = (y * w + x) * 4
+            img.rgba[i] = (c >> 16).to_u8()
+            img.rgba[i + 1] = (c >> 8).to_u8()
+            img.rgba[i + 2] = c.to_u8()
+        }
+    }
+    img
+}
+
+test "png keeps every pixel, transparency and dpi" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        let img = pattern(61, 37)
+        img.dpi = 144.0
+        for i in 0..61 * 37u64 { img.rgba[i * 4 + 3] = (i % 256).to_u8() }
+        let path = "$t/a.png"
+        save_png(img, path)?
+        let s = size(path)?
+        assert s.w == 61
+        assert s.h == 37
+        assert std.f64.abs(s.dpi - 144.0) < 0.1
+        let back = load(path)?
+        assert worst(img, back) == 0
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "jpeg quality changes size, and transparent parts become white" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        let img = pattern(200, 160)
+        img.dpi = 144.0
+        save_jpg(img, "$t/lo.jpg", 0.1)?
+        save_jpg(img, "$t/hi.jpg", 1.0)?
+        let lo = std.sys.Fs.read("$t/lo.jpg")?
+        let hi = std.sys.Fs.read("$t/hi.jpg")?
+        assert lo.len() * 2 < hi.len()
+        assert lo[0] == 0xFF
+        assert lo[1] == 0xD8
+        assert worst(img, load("$t/hi.jpg")?) <= 40
+        assert std.f64.abs(size("$t/hi.jpg")?.dpi - 144.0) < 0.6
+        save_jpg(Image.filled(32, 32, 0x102030, 0u8), "$t/clear.jpg", 0.9)?
+        assert near_px(load("$t/clear.jpg")?.pixel(16, 16), 0xFFFFFFFF, 2)
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "every exif orientation loads upright" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        save_jpg(quarters(96, 64), "$t/a.jpg", 1.0)?
+        let raw = std.sys.Fs.read("$t/a.jpg")?
+        // The colour at the upright top-left and top-right for orientation 1 to 8.
+        let left: [u32; 8] = [0xFF0000FF, 0x00FF00FF, 0xFFFFFFFF, 0x0000FFFF, 0xFF0000FF, 0x0000FFFF, 0xFFFFFFFF, 0x00FF00FF]
+        let right: [u32; 8] = [0x00FF00FF, 0xFF0000FF, 0x0000FFFF, 0xFFFFFFFF, 0x0000FFFF, 0xFF0000FF, 0x00FF00FF, 0xFFFFFFFF]
+        for o in 1..=8u64 {
+            let f: Vec<u8> = []
+            f.push_bytes(raw.view_of()[0..2])
+            // One EXIF block with only the orientation tag.
+            f.push_bytes([0xFF, 0xE1, 0, 34, 0x45, 0x78, 0x69, 0x66, 0, 0, 0x4D, 0x4D, 0, 42, 0, 0, 0, 8, 0, 1])
+            f.push_bytes([0x01, 0x12, 0, 3, 0, 0, 0, 1, 0, o.to_u8(), 0, 0, 0, 0, 0, 0])
+            // Drop the encoder's own APP blocks, which can hold a second orientation.
+            let at: u64 = 2
+            while raw[at] == 0xFF && raw[at + 1] >= 0xE0 && raw[at + 1] <= 0xEF {
+                at = at + 2 + raw[at + 2].to_u64() * 256 + raw[at + 3].to_u64()
+            }
+            f.push_bytes(raw.view_of()[at..raw.len()])
+            let path = "$t/o.jpg"
+            std.sys.Fs.write(path, f)?
+            let s = size(path)?
+            let img = load(path)?
+            assert (s.w, s.h) == (if o >= 5 { (64, 96) } else { (96, 64) })
+            assert img.w == s.w
+            assert near_px(img.pixel(8, 8), left[o - 1], 12)
+            assert near_px(img.pixel(img.w - 8, 8), right[o - 1], 12)
+        }
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+@target(os: "macos")
+test "heic and wide colour files load as srgb" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        let src = Image.filled(64, 48, 0xC86432, 255u8)
+        let png = "$t/a.png"
+        save_png(src, png)?
+        let heic = std.sys.command("/usr/bin/sips")
+        heic.args = ["-s", "format", "heic", png.clone(), "--out", "$t/a.heic"]
+        let _ = std.sys.Process.run(heic)?
+        assert near_px(load("$t/a.heic")?.pixel(30, 20), 0xC86432FF, 4)
+        let wide = std.sys.command("/usr/bin/sips")
+        wide.args = ["--matchTo", "/System/Library/ColorSync/Profiles/Display P3.icc", png.clone(), "--out", "$t/p3.png"]
+        let _ = std.sys.Process.run(wide)?
+        assert near_px(load("$t/p3.png")?.pixel(30, 20), 0xC86432FF, 3)
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "bad files give clear errors" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        let gone = "$t/none.png"
+        assert (try load(gone)).err() is .Some(.Open { .. })
+        std.sys.write_text("$t/text.png", "not a picture")?
+        assert (try load("$t/text.png")).err() is .Some(.Decode { .. })
+        let img = Image.filled(4, 4, 0, 255u8)
+        assert (try save_png(img, "$t/no/such/folder/a.png")).err() is .Some(.Write { .. })
+        assert (try save_png(Image.filled(0, 4, 0, 255u8), "$t/b.png")).err() is .Some(.BadSize)
+        std.sys.Fs.remove_tree(t)?
+    }
+}
+
+test "crop takes the right pixels" {
+    let img = pattern(50, 40)
+    let c = crop(img, annotate.Rect { x: 10.2, y: 5.0, w: 20.0, h: 10.0 })?
+    assert c.w == 20
+    assert c.h == 10
+    assert c.pixel(0, 0) == img.pixel(10, 5)
+    assert c.pixel(19, 9) == img.pixel(29, 14)
+    let edge = crop(img, annotate.Rect { x: 45.0, y: 0.0 - 5.0, w: 20.0, h: 10.0 })?
+    assert (edge.w, edge.h) == (5, 5)
+    assert (try crop(img, annotate.Rect { x: 60.0, y: 0.0, w: 5.0, h: 5.0 })).err() is .Some(.BadSize)
+}
+
+test "resize averages, and thumbnails keep the shape" {
+    let img = Image.filled(40, 40, 0, 255u8)
+    for y in 0..40u64 { for x in 0..40u64 { if (x + y) % 2 == 0 { for c in 0..3u64 { img.rgba[(y * 40 + x) * 4 + c] = 255 } } } }
+    let small = resize(img, 10, 10)?
+    for v in 0..100u64 { assert near_px(small.pixel(v % 10, v / 10), 0x808080FF, 1) }
+    let t = thumbnail(pattern(400, 100), 100, 100)?
+    assert (t.w, t.h) == (100, 25)
+    let big = resize(quarters(8, 8), 80, 80)?
+    assert big.pixel(5, 5) == 0xFF0000FF
+    assert big.pixel(75, 5) == 0x00FF00FF
+    // Transparent pixels must not add their hidden colour.
+    let half = Image.filled(2, 1, 0xFF0000, 255u8)
+    half.rgba[4] = 0
+    half.rgba[5] = 255
+    half.rgba[7] = 0
+    assert near_px(resize(half, 1, 1)?.pixel(0, 0), 0xFF000080, 1)
+}
+
+test "a polygon mask cuts to its bounds with a smooth edge" {
+    let img = Image.filled(60, 60, 0x3366CC, 255u8)
+    let p = [annotate.Point { x: 10.0, y: 10.0 }, annotate.Point { x: 50.0, y: 10.0 }, annotate.Point { x: 10.0, y: 50.0 }]
+    let m = mask_polygon(img, p)?
+    assert (m.w, m.h) == (40, 40)
+    assert m.pixel(3, 3) == 0x3366CCFF
+    assert m.pixel(38, 38) == 0
+    // The long edge goes through the middle of these pixels.
+    assert near_px(m.pixel(20, 19), 0x3366CC80, 4)
+    let sum = 0.0
+    for i in 0..1600u64 { sum = sum + m.rgba[i * 4 + 3].to_f64() / 255.0 }
+    assert std.f64.abs(sum - 800.0) < 4.0
+    // A path that goes around twice has no hole.
+    let twice: Vec<annotate.Point> = []
+    for i in 0..60u64 {
+        let a = i.to_f64() * std.f64.TAU / 30.0
+        twice.push(annotate.Point { x: 30.0 + 20.0 * std.f64.cos(a), y: 30.0 + 20.0 * std.f64.sin(a) })
+    }
+    assert mask_polygon(img, twice)?.pixel(20, 20) == 0x3366CCFF
+    assert (try mask_polygon(img, p[0..2])).err() is .Some(.BadSize)
+}
+
+test "highlight multiplies" {
+    let img = Image.filled(20, 20, 0x808080, 255u8)
+    img.rgba[0] = 0
+    highlight_rect(mut img, annotate.Rect { x: 0.0, y: 0.0, w: 10.0, h: 10.0 }, 0xFFFF00, 1.0)
+    assert img.pixel(5, 5) == 0x808000FF
+    assert img.pixel(0, 0) == 0x008000FF
+    assert img.pixel(10, 5) == 0x808080FF
+}
+
+test "the lens shows an enlarged source" {
+    let img = Image.filled(200, 200, 0xFFFFFF, 255u8)
+    // A black 4 x 4 square at 50, 50.
+    for y in 48..52u64 { for x in 48..52u64 { for c in 0..3u64 { img.rgba[(y * 200 + x) * 4 + c] = 0 } } }
+    magnify(mut img, annotate.Point { x: 50.0, y: 50.0 }, annotate.Point { x: 130.0, y: 130.0 }, 40.0, 5.0)
+    assert img.pixel(130, 130) == 0x000000FF
+    assert img.pixel(123, 123) == 0x000000FF
+    assert img.pixel(145, 130) == 0xFFFFFFFF
+    assert img.pixel(50, 50) == 0x000000FF
+    assert img.pixel(130, 190) == 0xFFFFFFFF
+    // The dark line around the ring.
+    let dark = false
+    for x in 168..176u64 { if img.pixel(x, 130) != 0xFFFFFFFF { dark = true } }
+    assert dark
+}

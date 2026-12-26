@@ -1,0 +1,13 @@
+Package {
+    name: "shell"
+    version: "0.1.0"
+    deps: [Dep { name: "native", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bs_shell_*"]
+        macos: Link {
+            c_sources: ["csrc/bs_shell_status.m", "csrc/bs_shell_hotkey.m", "csrc/bs_shell_app.m"]
+            c_flags: ["-fobjc-arc"]
+            frameworks: ["AppKit", "Foundation", "Carbon", "ImageIO", "ServiceManagement"]
+        }
+    }
+}

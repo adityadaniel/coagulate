@@ -1,0 +1,34 @@
+Package {
+    name: "share"
+    version: "0.1.0"
+    deps: [
+        Dep { name: "native", allow_ffi: true }
+    ]
+    ffi: Ffi {
+        symbols: ["bs_share_*"]
+        macos: Link {
+            c_sources: [
+                "csrc/bs_share_base.m"
+                "csrc/bs_share_clip.m"
+                "csrc/bs_share_panels.m"
+                "csrc/bs_share_ocr.m"
+                "csrc/bs_share_upload.m"
+                "csrc/bs_share_server.m"
+                "csrc/bs_share_testkit.m"
+            ]
+            c_flags: ["-fobjc-arc"]
+            frameworks: [
+                "AppKit"
+                "Foundation"
+                "CoreGraphics"
+                "QuartzCore"
+                "ImageIO"
+                "UniformTypeIdentifiers"
+                "QuickLookThumbnailing"
+                "CoreImage"
+                "Vision"
+                "Security"
+            ]
+        }
+    }
+}

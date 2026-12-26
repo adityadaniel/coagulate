@@ -1,0 +1,66 @@
+namespace app
+
+fn after(move msgs: Vec<Msg>) -> State {
+    let s = State {}
+    let cmds = ui.Cmds.new<Msg>()
+    for m in move msgs { on(mut s, move m, mut cmds) }
+    s
+}
+
+test "each switch changes its own setting" {
+    let all: [Flag; 20] = [.Sounds, .CopyAfter, .SaveAfter, .QuickPanel, .Cursor, .Shadow, .Dock, .Login, .Mic,
+        .SystemAudio, .Webcam, .RecCursor, .Halo, .Clicks, .Keys, .CamRound, .PinFade, .GifLoop, .UploadOn, .CopyLink]
+    for f in all {
+        let s = after([Msg.Toggle { flag: f }])
+        assert s.dirty
+        for g in all { assert (flag_of(s.settings, g) != flag_of(shell.Settings.defaults(), g)) == (f == g) }
+    }
+}
+
+test "numbers stay in their limits" {
+    let s = after([Msg.SetNumber { which: .Quality, value: 400.0 }, Msg.SetNumber { which: .Timer, value: -3.0 }])
+    assert s.settings.jpeg_quality == 100
+    assert s.settings.timer_seconds == 1
+}
+
+test "a typed secret does not go to the settings file" {
+    let s = after([Msg.SetText { which: .Secret, value: "hunter2" }])
+    assert !s.dirty
+    assert s.secret == "hunter2"
+    assert !s.settings.to_json().contains("hunter2")
+}
+
+test "system work goes to the queue" {
+    let s = after([Msg.Run { command: "capture.area" }, Msg.Do { act: .Pin, id: "4" }])
+    assert s.todo.len() == 2
+}
+
+test "editor effects keep their order and get the window id" {
+    let child = ui.Cmds.new<editor.Msg>()
+    child.send(editor.Msg.Undo)
+    child.send(editor.Msg.Redo)
+    let out = ui.Cmds.new<Msg>()
+    forward(7, move child, mut out)
+    assert out.len() == 2
+    let .Some(last) = out.pop() else { assert false; return }
+    let good = match last { .Send { msg } => match msg { .Editor { id, msg } => id == 7 && msg is .Redo, _ => false }, _ => false }
+    assert good
+}
+
+test "closing an editor waits for the main loop" {
+    let s = after([Msg.Close { win: .Editor { id: 3 } }])
+    assert s.todo.len() == 1
+}
+
+test "only our own temporary pictures are taken for deletion" {
+    let list: Vec<str> = ["/tmp/ours.png"]
+    assert !take_scratch(mut list, "/Users/me/Pictures/mine.png")
+    assert list.len() == 1
+    assert take_scratch(mut list, "/tmp/ours.png")
+    assert list.is_empty()
+}
+
+test "a webcam corner stays in its limits" {
+    assert after([Msg.SetCorner { ix: 9 }]).settings.record.webcam_corner == 3
+    assert after([Msg.SetCorner { ix: 1 }]).settings.record.webcam_corner == 1
+}

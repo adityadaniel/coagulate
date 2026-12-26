@@ -1,0 +1,186 @@
+namespace annotate
+
+pub fn Point.new(x: f64, y: f64) -> Point { Point { x, y } }
+
+pub fn Point.dist(a: Point, b: Point) -> f64 { std.f64.hypot(b.x - a.x, b.y - a.y) }
+
+pub fn Point.is_finite(p: Point) -> bool { p.x.is_finite() && p.y.is_finite() }
+
+priv fn shift_point(p: Point, dx: f64, dy: f64) -> Point { Point { x: p.x + dx, y: p.y + dy } }
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect { Rect { x, y, w, h } }
+
+/// The rectangle between two opposite corners, in any order.
+pub fn Rect.from_corners(a: Point, b: Point) -> Rect {
+    let x = std.f64.min(a.x, b.x)
+    let y = std.f64.min(a.y, b.y)
+    Rect { x, y, w: (b.x - a.x).abs(), h: (b.y - a.y).abs() }
+}
+
+pub fn Rect.right(r: Rect) -> f64 { r.x + r.w }
+pub fn Rect.bottom(r: Rect) -> f64 { r.y + r.h }
+pub fn Rect.center(r: Rect) -> Point { Point { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 } }
+pub fn Rect.area(r: Rect) -> f64 { r.w * r.h }
+
+pub fn Rect.is_finite(r: Rect) -> bool {
+    r.x.is_finite() && r.y.is_finite() && r.w.is_finite() && r.h.is_finite()
+}
+
+/// The edges are inside.
+pub fn Rect.contains(r: Rect, p: Point) -> bool {
+    p.x >= r.x && p.x <= r.x + r.w && p.y >= r.y && p.y <= r.y + r.h
+}
+
+/// Grows each side by `by`. A negative value shrinks, but not below zero size.
+pub fn Rect.grow(r: Rect, by: f64) -> Rect {
+    let w = std.f64.max(r.w + 2.0 * by, 0.0)
+    let h = std.f64.max(r.h + 2.0 * by, 0.0)
+    Rect { x: r.x + (r.w - w) / 2.0, y: r.y + (r.h - h) / 2.0, w, h }
+}
+
+pub fn Rect.offset(r: Rect, dx: f64, dy: f64) -> Rect { Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h } }
+
+/// The common part, or `.None` when it has no area.
+pub fn Rect.intersect(a: Rect, b: Rect) -> Option<Rect> {
+    let x = std.f64.max(a.x, b.x)
+    let y = std.f64.max(a.y, b.y)
+    let w = std.f64.min(a.right(), b.right()) - x
+    let h = std.f64.min(a.bottom(), b.bottom()) - y
+    if w > 0.0 && h > 0.0 { return .Some(Rect { x, y, w, h }) }
+    .None
+}
+
+/// The distance from `p` to the segment `a`-`b`.
+pub fn segment_distance(p: Point, a: Point, b: Point) -> f64 {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let len2 = dx * dx + dy * dy
+    if len2 <= 0.0 { return p.dist(a) }
+    let t = std.f64.clamp(((p.x - a.x) * dx + (p.y - a.y) * dy) / len2, 0.0, 1.0)
+    p.dist(Point { x: a.x + dx * t, y: a.y + dy * t })
+}
+
+/// The distance from `p` to an open line through `points`.
+pub fn path_distance(p: Point, points: [Point]) -> f64 {
+    if points.len() == 0 { return std.f64.INFINITY }
+    let best = p.dist(points[0])
+    for i in 1..points.len() {
+        best = std.f64.min(best, segment_distance(p, points[i - 1], points[i]))
+    }
+    best
+}
+
+/// Even-odd test for a closed polygon.
+pub fn polygon_contains(points: [Point], p: Point) -> bool {
+    let n = points.len()
+    if n < 3 { return false }
+    let inside = false
+    for i in 0..n {
+        let a = points[i]
+        let b = points[(i + 1) % n]
+        if (a.y > p.y) != (b.y > p.y) && p.x < (b.x - a.x) * (p.y - a.y) / (b.y - a.y) + a.x {
+            inside = !inside
+        }
+    }
+    inside
+}
+
+/// The bounds of some points. No points give an empty rectangle.
+pub fn points_bounds(points: [Point]) -> Rect {
+    if points.len() == 0 { return Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 } }
+    let lo = points[0]
+    let hi = points[0]
+    for p in points {
+        lo = Point { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+        hi = Point { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+    }
+    Rect.from_corners(lo, hi)
+}
+
+/// Moves `p` to the nearest 45-degree direction from `from`.
+pub fn snap_angle(start: Point, p: Point) -> Point {
+    let dx = p.x - start.x
+    let dy = p.y - start.y
+    let step = std.f64.PI / 4.0
+    let turn = (std.f64.atan2(dy, dx) / step).round().to_i64()
+    // Exact arithmetic for the eight directions, so that a level line is really level.
+    let side = if dx.abs() > dy.abs() { dx.abs() } else { dy.abs() }
+    let mean = (dx.abs() + dy.abs()) / 2.0
+    match turn {
+        0 => Point { x: start.x + side, y: start.y },
+        1 => Point { x: start.x + mean, y: start.y + mean },
+        2 => Point { x: start.x, y: start.y + side },
+        3 => Point { x: start.x - mean, y: start.y + mean },
+        -1 => Point { x: start.x + mean, y: start.y - mean },
+        -2 => Point { x: start.x, y: start.y - side },
+        -3 => Point { x: start.x - mean, y: start.y - mean },
+        _ => Point { x: start.x - side, y: start.y },
+    }
+}
+
+/// Moves `p` so that `start` and `p` are corners of a square.
+pub fn snap_square(start: Point, p: Point) -> Point {
+    let dx = p.x - start.x
+    let dy = p.y - start.y
+    let side = std.f64.max(dx.abs(), dy.abs())
+    Point {
+        x: start.x + (if dx < 0.0 { 0.0 - side } else { side })
+        y: start.y + (if dy < 0.0 { 0.0 - side } else { side })
+    }
+}
+
+/// Rounds a path: each corner is cut twice. The end points stay.
+pub fn smooth_path(points: [Point]) -> Vec<Point> {
+    let path = points.to_vec()
+    if path.len() < 3 { return path }
+    for _ in 0..2 {
+        let next: Vec<Point> = [path[0]]
+        for i in 1..path.len() {
+            let a = path[i - 1]
+            let b = path[i]
+            if i > 1 { next.push(Point { x: a.x * 0.75 + b.x * 0.25, y: a.y * 0.75 + b.y * 0.25 }) }
+            if i + 1 < path.len() { next.push(Point { x: a.x * 0.25 + b.x * 0.75, y: a.y * 0.25 + b.y * 0.75 }) }
+        }
+        next.push(path[path.len() - 1])
+        path = next
+    }
+    path
+}
+
+priv fn is_corner(h: Handle) -> bool { h is .NW | .NE | .SE | .SW }
+
+/// The eight handles of a box, clockwise from the top-left.
+pub fn rect_handles(r: Rect) -> Vec<HandlePoint> {
+    let c = r.center()
+    [
+        HandlePoint { handle: .NW, at: Point { x: r.x, y: r.y } },
+        HandlePoint { handle: .N, at: Point { x: c.x, y: r.y } },
+        HandlePoint { handle: .NE, at: Point { x: r.right(), y: r.y } },
+        HandlePoint { handle: .E, at: Point { x: r.right(), y: c.y } },
+        HandlePoint { handle: .SE, at: Point { x: r.right(), y: r.bottom() } },
+        HandlePoint { handle: .S, at: Point { x: c.x, y: r.bottom() } },
+        HandlePoint { handle: .SW, at: Point { x: r.x, y: r.bottom() } },
+        HandlePoint { handle: .W, at: Point { x: r.x, y: c.y } },
+    ]
+}
+
+/// The box after a handle moves by `dx`, `dy`. It can cross the opposite side.
+/// `keep_ratio` keeps the shape of the box when a corner moves.
+pub fn drag_rect(r: Rect, handle: Handle, dx: f64, dy: f64, keep_ratio: bool) -> Rect {
+    let left = r.x
+    let top = r.y
+    let right = r.right()
+    let bottom = r.bottom()
+    if handle is .NW | .W | .SW { left = left + dx }
+    if handle is .NE | .E | .SE { right = right + dx }
+    if handle is .NW | .N | .NE { top = top + dy }
+    if handle is .SW | .S | .SE { bottom = bottom + dy }
+    if keep_ratio && is_corner(handle) && r.w > 0.0 && r.h > 0.0 {
+        let scale = std.f64.max((right - left).abs() / r.w, (bottom - top).abs() / r.h)
+        let w = (if right < left { 0.0 - r.w } else { r.w }) * scale
+        let h = (if bottom < top { 0.0 - r.h } else { r.h }) * scale
+        if handle is .NW | .SW { left = right - w } else { right = left + w }
+        if handle is .NW | .NE { top = bottom - h } else { bottom = top + h }
+    }
+    Rect.from_corners(Point { x: left, y: top }, Point { x: right, y: bottom })
+}

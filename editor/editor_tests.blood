@@ -1,0 +1,466 @@
+namespace editor
+
+// These tests drive the real view and the real update in a scene without a window.
+
+priv struct Rig { scene: ui.Scene<Msg>, shell: ui.FakeShell, s: State }
+
+priv fn on_msg(mut s: State, move m: Msg, move c: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    let q = move c
+    update(mut s, move m, mut q)
+    q
+}
+
+priv fn rig(move s: State) -> Rig {
+    let g = Rig { scene: ui.Scene.open<Msg>(1024, 1180.0, 780.0), shell: ui.FakeShell {}, s: move s }
+    g.scene.prefer(.Instant)
+    g.paint()
+    g
+}
+
+/// A 400 by 300 picture. With `Fit` it shows at 2 image pixels for each point: 200 by 150 points.
+priv fn blank_rig() -> Rig { rig(from_image(raster.Image.filled(400, 300, 0xFFFFFF, 255), "shot.png")) }
+
+priv fn Rig.paint(mut g: Rig) { let _ = g.scene.step_with(g.s, mut g.shell, ui.OutlineText {}, draw) }
+priv fn Rig.input(mut g: Rig, e: ui.Input) { g.scene.input_with(mut g.s, e, draw, on_msg); g.paint() }
+priv fn Rig.key(mut g: Rig, k: ui.KeyIn, mods: ui.Mods = ui.Mods {}) { g.input(.Key { key: k, mods }) }
+priv fn Rig.letter(mut g: Rig, c: u32, mods: ui.Mods = ui.Mods {}) { g.key(.Char { ch: c }, mods) }
+/// The place of a control. A test fails when the control is not there.
+priv fn Rig.rect(g: Rig, id: ui.Id) -> ui.Rect {
+    let r = g.scene.rect_of(id)
+    assert r.is_some()
+    r.unwrap_or(ui.Rect.new(0.0, 0.0, 0.0, 0.0))
+}
+priv fn Rig.left_of(g: Rig, id: u64) -> f64 { if g.s.doc.layer(id) is .Some(l) { l.bounds().x } else { -1.0 } }
+priv fn Rig.click(mut g: Rig, id: ui.Id) {
+    let r = g.rect(id)
+    g.input(.Down { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+    g.input(.Up { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+}
+/// The window point of an image pixel.
+priv fn Rig.at(g: Rig, x: f64, y: f64) -> (f32, f32) {
+    let r = g.rect(ui.key("editor").child("mid").child("stage"))
+    let f = g.s.frame()
+    let (vx, vy) = g.s.viewport(CanvasSize { w: r.w.to_f64(), h: r.h.to_f64() }).to_view(x - f.x, y - f.y)
+    (r.x + vx.to_f32(), r.y + vy.to_f32())
+}
+priv fn Rig.drag(mut g: Rig, x0: f64, y0: f64, x1: f64, y1: f64) {
+    let (ax, ay) = g.at(x0, y0)
+    let (bx, by) = g.at(x1, y1)
+    g.input(.Down { x: ax, y: ay })
+    g.input(.Move { x: (ax + bx) / 2.0, y: (ay + by) / 2.0 })
+    g.input(.Move { x: bx, y: by })
+    g.input(.Up { x: bx, y: by })
+}
+priv fn Rig.count(g: Rig) -> u64 { g.s.doc.layers().len() }
+priv fn top_id(name: str) -> ui.Id { ui.key("editor").child("top").child(name) }
+priv fn panel_id(a: str, b: str) -> ui.Id { ui.key("editor").child("mid").child("panel").child(a).child(b) }
+
+test "each tool has its own key and the rail button selects it" {
+    let g = blank_rig()
+    for i in 0..TOOL_COUNT {
+        let t = tool_info(i)
+        for j in 0..i { assert tool_info(j).key != t.key }
+        g.letter(t.key.byte(0).to_u32() + 32)
+        assert g.s.tool == t.tool
+        g.s.tool = if i == 0 { .Pen } else { .Select }
+        g.paint()
+        g.click(ui.key("editor").child("mid").child("rail").child(t.name).child("hit"))
+        assert g.s.tool == t.tool
+    }
+}
+
+test "a drag with each drawing tool adds one mark at the dragged pixels" {
+    for i in 1..14u64 {
+        let g = blank_rig()
+        let t = tool_info(i)
+        g.letter(t.key.byte(0).to_u32() + 32)
+        g.drag(100.0, 80.0, 240.0, 180.0)
+        assert g.count() == 1
+        assert g.s.doc.layers()[0].shape.tool() == t.tool
+        if t.tool is .Rect | .RoundRect | .Ellipse | .Blur | .Pixelate {
+            let b = g.s.doc.layers()[0].bounds()
+            assert near(b.x, 100.0, 1.0) && near(b.y, 80.0, 1.0) && near(b.w, 140.0, 1.0) && near(b.h, 100.0, 1.0)
+        }
+    }
+}
+
+test "undo, redo, delete, duplicate, order and nudge work from the keyboard" {
+    let g = blank_rig()
+    g.letter('r')
+    g.drag(50.0, 50.0, 100.0, 100.0)
+    g.letter('o')
+    g.drag(200.0, 50.0, 260.0, 100.0)
+    assert g.count() == 2
+    g.letter('z', cmd())
+    assert g.count() == 1
+    g.letter('z', cmd_shift())
+    assert g.count() == 2
+    g.letter('a', cmd())
+    assert g.s.selected_count() == 2
+    g.key(.Escape)
+    assert g.s.selected_count() == 0
+    g.drag(230.0, 50.0, 230.0, 50.0)
+    assert g.s.selected_count() == 1
+    let id = g.s.doc.selection()[0]
+    let x = g.left_of(id)
+    g.key(.Right)
+    g.key(.Right, ui.Mods { shift: true })
+    assert near(g.left_of(id), x + 11.0, 0.01)
+    g.letter('[', cmd_shift())
+    assert g.s.doc.layers()[0].id == id
+    g.letter(']', cmd())
+    assert g.s.doc.layers()[1].id == id
+    g.letter('d', cmd())
+    assert g.count() == 3
+    g.key(.Backspace)
+    assert g.count() == 2
+    g.click(top_id("undo").child("hit"))
+    assert g.count() == 3
+}
+
+test "a slider drag is one undo step and changes the selected mark" {
+    let g = blank_rig()
+    g.letter('r')
+    g.drag(50.0, 50.0, 200.0, 200.0)
+    let old = g.s.shown_style().width
+    let r = g.rect(panel_id("width", "track").child("hit"))
+    let y = r.y + r.h / 2.0
+    for goal in [0.5f32, 0.9f32] {
+        g.input(.Down { x: r.x + 20.0, y })
+        g.input(.Move { x: r.x + r.w * 0.3, y })
+        g.input(.Move { x: r.x + r.w * goal, y })
+        g.input(.Up { x: r.x + r.w * goal, y })
+    }
+    let wide = g.s.doc.layers()[0].style.width
+    assert wide > 40.0 && wide < 60.0
+    g.letter('z', cmd())
+    let mid = g.s.doc.layers()[0].style.width
+    assert mid > 10.0 && mid < 25.0
+    g.letter('z', cmd())
+    assert g.s.doc.layers()[0].style.width == old
+}
+
+test "a swatch, an emoji and the switches change the style" {
+    let g = blank_rig()
+    g.letter('r')
+    let r = g.rect(ui.key("editor").child("mid").child("panel").child("colors"))
+    let x = r.x + 13.0 + (r.w - 26.0) / 5.0 * 5.0
+    g.input(.Down { x, y: r.y + 13.0 })
+    g.input(.Up { x, y: r.y + 13.0 })
+    assert g.s.shown_style().color == 0x3F8CE8 && g.s.hex.value == "#3F8CE8"
+    g.click(ui.key("editor").child("mid").child("panel").child("fill"))
+    assert g.s.shown_style().fill
+    g.letter('t')
+    g.click(ui.key("editor").child("mid").child("panel").child("bg"))
+    assert g.s.shown_style().text_bg
+    g.letter('e')
+    let q = g.rect(ui.key("editor").child("mid").child("panel").child("emoji"))
+    g.input(.Down { x: q.x + 16.0, y: q.y + 16.0 })
+    g.input(.Up { x: q.x + 16.0, y: q.y + 16.0 })
+    assert g.s.shown_emoji() == "👍"
+}
+
+test "hex text" {
+    assert parse_hex("#3F8CE8") == Option.Some(0x3F8CE8u32)
+    assert parse_hex("abc") == Option.Some(0xAABBCCu32)
+    assert parse_hex("12345") is .None
+    assert parse_hex("zzzzzz") is .None
+    assert hex_text(0x00000F) == "#00000F"
+}
+
+test "a typed color applies when it is complete" {
+    let g = blank_rig()
+    g.letter('r')
+    let field = panel_id("colors", "hex").child("field")
+    g.input(.Focus { id: field })
+    g.letter('a', cmd())
+    g.input(.Commit { text: "#12ab" })
+    assert g.s.shown_style().color != 0x12AB00
+    g.input(.Commit { text: "34" })
+    assert g.s.shown_style().color == 0x12AB34
+    // Letters go to the field, not to the tools.
+    assert g.s.tool is .Rect
+    g.key(.Enter)
+    assert g.s.hex.value == "#12AB34"
+}
+
+test "text: click, type, line break, finish and edit again" {
+    let g = blank_rig()
+    g.letter('t')
+    g.drag(40.0, 60.0, 40.0, 60.0)
+    assert g.s.typing.is_some()
+    let field = ui.key("editor").child("mid").child("stage").child("typing").child("field")
+    assert g.scene.focused() == field
+    g.input(.Commit { text: "Hello" })
+    g.key(.Enter, ui.Mods { shift: true })
+    g.input(.Commit { text: "you" })
+    let .Text { text, .. } = g.s.doc.layers()[0].shape else { assert false; return }
+    assert text == "Hello\nyou"
+    g.key(.Enter)
+    assert g.s.typing.is_none() && g.count() == 1
+    g.letter('v')
+    let b = g.s.doc.layers()[0].bounds()
+    let (x, y) = g.at(b.x + b.w / 2.0, b.y + b.h / 2.0)
+    for _ in 0..2u64 { g.input(.Down { x, y }); g.input(.Up { x, y }) }
+    assert g.s.typing.is_some()
+    g.key(.Escape)
+    assert g.s.typing.is_none()
+    // An empty text leaves no mark.
+    g.letter('t')
+    g.drag(200.0, 200.0, 200.0, 200.0)
+    g.key(.Escape)
+    assert g.count() == 1
+}
+
+test "crop: apply, change, cancel and remove" {
+    let g = blank_rig()
+    g.letter('c')
+    g.drag(100.0, 50.0, 300.0, 250.0)
+    g.key(.Enter)
+    assert g.s.tool is .Select && g.s.has_crop()
+    assert near(g.s.frame().w, 200.0, 1.0) && near(g.s.frame().h, 200.0, 1.0)
+    // A mark lands on the right pixel of the full image also after a crop.
+    g.letter('r')
+    g.drag(150.0, 100.0, 200.0, 150.0)
+    assert near(g.s.doc.layers()[0].bounds().x, 150.0, 1.0)
+    let kept = g.s.doc.crop()
+    g.letter('c')
+    assert g.s.frame().w == 400.0
+    g.drag(100.0, 150.0, 200.0, 150.0)
+    g.key(.Escape)
+    assert g.s.doc.crop() == kept
+    g.letter('c')
+    g.click(panel_id("crop", "clear"))
+    assert !g.s.has_crop()
+}
+
+test "hide annotations changes the exported picture" {
+    let g = blank_rig()
+    g.letter('r')
+    g.drag(50.0, 50.0, 100.0, 100.0)
+    g.letter('\\')
+    assert g.s.doc.all_hidden() && g.s.note.is_some()
+    g.click(top_id("eye").child("hit"))
+    assert !g.s.doc.all_hidden()
+}
+
+test "zoom and pan keep the pixel below the pointer" {
+    let g = blank_rig()
+    let (x, y) = g.at(120.0, 90.0)
+    g.input(.Move { x, y })
+    let size = g.s.canvas
+    let c = ui.Cmds.new<Msg>()
+    let at = Spot { x: (x - RAIL_W).to_f64(), y: (y - TOP_H).to_f64() }
+    let before = g.s.pixel_at(at, size)
+    update(mut g.s, .Wheel { at, dx: 0.0, dy: -60.0, zoom: true, size }, mut c)
+    let after = g.s.pixel_at(at, size)
+    assert near(before.x, after.x, 0.6) && near(before.y, after.y, 0.6)
+    assert g.s.camera is .Free { .. }
+    g.letter('9', cmd())
+    assert g.s.camera is .Fit
+    g.letter('0', cmd())
+    assert near(g.s.viewport(size).zoom, 1.0, 0.001)
+    for _ in 0..12u64 { g.letter('=', cmd()) }
+    let from = g.s.pixel_at(at, size)
+    g.input(.Wheel { x, y, dx: 30.0, dy: 40.0, precise: true })
+    let to = g.s.pixel_at(at, size)
+    assert to.x > from.x && to.y > from.y
+}
+
+test "space and drag moves the picture and draws nothing" {
+    let g = blank_rig()
+    for _ in 0..12u64 { g.letter('=', cmd()) }
+    g.letter('r')
+    g.key(.Space)
+    assert g.s.space
+    assert g.scene.focused() == ui.key("editor").child("mid").child("stage").child("canvas")
+    let p = g.s.pixel_at(Spot { x: 100.0, y: 100.0 }, g.s.canvas)
+    g.input(.Down { x: 400.0, y: 400.0 })
+    g.input(.Move { x: 380.0, y: 390.0 })
+    g.input(.Up { x: 380.0, y: 390.0 })
+    let q = g.s.pixel_at(Spot { x: 100.0, y: 100.0 }, g.s.canvas)
+    assert g.count() == 0 && q.x > p.x && q.y > p.y
+}
+
+test "the action controls queue their requests one time" {
+    let g = blank_rig()
+    g.letter('c', cmd())
+    g.letter('s', cmd())
+    g.letter('s', cmd_shift())
+    for n in ["pin", "upload", "ocr", "shield"] { g.click(top_id(n).child("hit")) }
+    let got = take_requests(mut g.s)
+    assert got.len() == 7
+    assert got[0] is .Copy
+    assert got[1] == Request.Save { source: "" }
+    assert got[2] == Request.SaveAs { name: "shot" }
+    assert got[3] is .Pin && got[4] is .Upload && got[5] is .Ocr { .. } && got[6] is .HideSensitive { .. }
+    assert take_requests(mut g.s).len() == 0
+    let share = top_id("share").child("hit")
+    g.click(share)
+    let last = take_requests(mut g.s)
+    assert last.len() == 1 && last[0] is .Share { .. }
+    g.letter('w', cmd())
+    assert take_requests(mut g.s)[0] is .Close
+}
+
+test "drag out asks one time for each drag" {
+    let g = blank_rig()
+    let r = g.rect(top_id("drag").child("hit"))
+    for _ in 0..2u64 {
+        g.input(.Down { x: r.x + 20.0, y: r.y + 10.0 })
+        g.input(.Move { x: r.x + 22.0, y: r.y + 10.0 })
+        assert take_requests(mut g.s).len() == 0
+        g.input(.Move { x: r.x + 40.0, y: r.y + 60.0 })
+        g.input(.Move { x: r.x + 50.0, y: r.y + 90.0 })
+        g.input(.Up { x: r.x + 50.0, y: r.y + 90.0 })
+        assert take_requests(mut g.s) == [Request.Drag]
+    }
+}
+
+test "sensitive areas become blurs in one undo step" {
+    let g = blank_rig()
+    set_busy(mut g.s, "Searching")
+    g.paint()
+    apply_sensitive(mut g.s, [annotate.Rect { x: 10.0, y: 10.0, w: 80.0, h: 20.0 }, annotate.Rect { x: 10.0, y: 60.0, w: 80.0, h: 20.0 }])
+    g.paint()
+    assert g.count() == 2 && g.s.busy.is_empty()
+    assert g.s.doc.layers()[0].shape.tool() is .Blur
+    g.letter('z', cmd())
+    assert g.count() == 0
+    apply_sensitive(mut g.s, [])
+    assert g.s.note.is_some()
+}
+
+test "the highlighter snaps to a control in the picture" {
+    let img = raster.Image.filled(400, 300, 0xFFFFFF, 255)
+    // A grey button at (100, 100), 120 by 40.
+    for y in 100..140u64 { for x in 100..220u64 { for k in 0..3u64 { img.rgba[(y * 400 + x) * 4 + k] = 120u8 } } }
+    let g = rig(from_image(move img, "b.png"))
+    g.letter('h')
+    g.drag(106.0, 105.0, 212.0, 136.0)
+    let b = g.s.doc.layers()[0].bounds()
+    assert near(b.x, 100.0, 2.0) && near(b.y, 100.0, 2.0) && near(b.w, 120.0, 3.0) && near(b.h, 40.0, 3.0)
+}
+
+test "a message goes away, but only the old one" {
+    let g = blank_rig()
+    notify(mut g.s, "one", .Good)
+    let id = g.s.note_count
+    notify(mut g.s, "two", .Bad)
+    let c = ui.Cmds.new<Msg>()
+    update(mut g.s, .NoteOff(id), mut c)
+    assert g.s.note.is_some()
+    update(mut g.s, .NoteOff(id + 1), mut c)
+    assert g.s.note.is_none()
+}
+
+test "the empty state draws and keeps the keys safe" {
+    let g = rig(empty())
+    let letters: Vec<u32> = ['r', 't', 'c', 'z']
+    for k in letters { g.letter(k); g.letter(k, cmd()) }
+    g.input(.Down { x: 400.0, y: 400.0 })
+    g.input(.Up { x: 400.0, y: 400.0 })
+    assert g.count() == 0 && take_requests(mut g.s).len() == 0
+}
+
+test "very small and very tall pictures draw" {
+    for d in [(1u64, 1u64), (3u64, 900u64), (60u64, 20000u64)] {
+        let g = rig(from_image(raster.Image.filled(d.0, d.1, 0x808080, 255), "x.png"))
+        g.letter('0', cmd())
+        g.letter('=', cmd())
+        g.letter('r')
+        g.drag(0.0, 0.0, 1.0, 1.0)
+        assert g.s.viewport(g.s.canvas).k > 0.0
+    }
+}
+
+test "unsaved changes" {
+    let g = blank_rig()
+    assert !g.s.is_dirty()
+    g.letter('r')
+    g.drag(50.0, 50.0, 100.0, 100.0)
+    assert g.s.is_dirty()
+    mark_saved(mut g.s)
+    assert !g.s.is_dirty()
+}
+
+test "the export has the marks and the crop, and equals the preview" {
+    provide { raster.Native, ui.WindowHost } {
+        let g = blank_rig()
+        g.letter('r')
+        g.drag(100.0, 100.0, 200.0, 200.0)
+        g.letter('t')
+        g.drag(220.0, 120.0, 220.0, 120.0)
+        g.input(.Commit { text: "Word" })
+        g.key(.Enter)
+        let .Ok(full) = try export_image(g.s) else { assert false; return }
+        assert full.w == 400 && full.h == 300
+        let .Some(p) = std.mem.replace(mut g.s.preview, .None) else { assert false; return }
+        let drawn = try p.draw(g.s.doc.draw_ops_without(0).view_of())
+        assert drawn is .Ok(_)
+        assert p.image.rgba == full.rgba
+        g.s.preview = .Some(move p)
+        g.letter('c')
+        g.drag(90.0, 90.0, 210.0, 210.0)
+        g.key(.Enter)
+        let .Ok(part) = try export_image(g.s) else { assert false; return }
+        let c = g.s.doc.export_rect()
+        assert part.w == c.w.to_u64() && part.h == c.h.to_u64()
+        let x = 100 - c.x.to_u64()
+        let y = 150 - c.y.to_u64()
+        assert part.rgba[(y * part.w + x) * 4 + 1] < 128u8
+        // A window without a screen gets no textures and no error.
+        let sh = ui.Window.headless(.Dark)
+        assert !sync_image(mut g.s, mut sh)
+        release(mut g.s, mut sh)
+    }
+}
+
+test "a missing file shows an error" {
+    provide { raster.Native } {
+        let g = rig(open("/nowhere/lost.png"))
+        assert !g.s.ready() && !g.s.error.is_empty()
+        g.click(ui.key("editor").child("mid").child("stage").child("none").child("close"))
+        assert take_requests(mut g.s) == [Request.Close]
+    }
+}
+
+priv fn tip_box(id: ui.Id) -> ui.Id { id.child("at").index(0).child("in").child("tip").child("box") }
+
+test "a tooltip shows beside its button and stays in the window" {
+    let g = blank_rig()
+    g.letter('r')
+    g.drag(50.0, 50.0, 100.0, 100.0)
+    let rail = ui.key("editor").child("mid").child("rail")
+    let zoom = ui.key("editor").child("status")
+    for id in [rail.child("Pen"), top_id("undo"), top_id("share"), panel_id("arrange", "front"), panel_id("arrange", "del"), zoom.child("fit")] {
+        let r = g.rect(id)
+        assert g.scene.rect_of(tip_box(id)) is .None
+        g.input(.Move { x: r.x + r.w / 2.0, y: r.y + r.h / 2.0 })
+        g.paint()
+        let b = g.rect(tip_box(id))
+        assert b.x >= 0.0 && b.y >= 0.0 && b.x + b.w <= 1180.0 && b.y + b.h <= 780.0
+        // It does not cover its button.
+        assert b.x >= r.x + r.w || b.y >= r.y + r.h || b.y + b.h <= r.y
+    }
+}
+
+test "hidden blur marks give a warning that stays until they show again" {
+    let g = blank_rig()
+    let warning = ui.key("editor").child("mid").child("stage").child("exposed").child("pill")
+    g.letter('r')
+    g.drag(50.0, 50.0, 100.0, 100.0)
+    g.letter('\\')
+    assert !g.s.is_exposed() && g.scene.rect_of(warning) is .None
+    g.letter('\\')
+    g.letter('x')
+    g.drag(150.0, 50.0, 200.0, 100.0)
+    assert !g.s.is_exposed()
+    g.letter('\\')
+    let c = ui.Cmds.new<Msg>()
+    update(mut g.s, .NoteOff(g.s.note_count), mut c)
+    g.paint()
+    assert g.s.is_exposed() && g.scene.rect_of(warning) is .Some(_)
+    g.click(warning.child("show"))
+    assert !g.s.is_exposed() && g.scene.rect_of(warning) is .None
+}

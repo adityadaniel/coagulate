@@ -1,0 +1,192 @@
+namespace capture
+
+/// A rectangle in global points, top-left origin.
+@derive(Copy, Eq, Show) pub struct Rect { pub x: f64 = 0.0, pub y: f64 = 0.0, pub w: f64 = 0.0, pub h: f64 = 0.0 }
+
+/// What to capture. `Fullscreen` is the display with the pointer. `AllDisplays` joins every display in one picture.
+/// `Area`, `Window`, `Lasso`, `Ocr` and `Scroll` open the selection overlay first.
+@derive(Copy, Eq, Show) pub enum Mode {
+    Fullscreen
+    AllDisplays
+    Display { id: u32 }
+    Area
+    Window
+    WindowId { id: u32 }
+    Fixed { rect: Rect }
+    Lasso
+    Ocr
+    Scroll
+}
+
+/// Capture options. `path` is an absolute PNG path; for `Mode.Scroll` it is the folder for the frames.
+pub struct Options {
+    pub path: str
+    pub cursor: bool = false
+    /// Keep the shadow in a window capture.
+    pub shadow: bool = true
+    /// Seconds to wait, with a countdown on the screen. Our windows are hidden during the wait.
+    pub delay: i32 = 0
+    pub loupe: bool = true
+    pub crosshair: bool = true
+    /// Highlight the window under the pointer; a click takes it.
+    pub snap: bool = true
+    /// Show handles after the drag and wait for Return, in place of an immediate capture.
+    pub adjust: bool = false
+    /// Leave the windows of this app out of the picture.
+    pub hide_app: bool = true
+    /// Scroll automatically when the permission allows it.
+    pub auto_scroll: bool = true
+    pub max_frames: i32 = 120
+}
+
+/// Why a capture did not start.
+@derive(Copy, Eq, Show) pub enum CaptureError {
+    /// Another capture is open. Only one can run.
+    Busy
+    /// Screen Recording permission is off. Ask with `native.System.request_screen_access()`.
+    NoScreenAccess
+    /// Captures start on the main thread only.
+    WrongThread
+    /// `path` is not absolute, or a rectangle or purpose is empty.
+    BadOptions
+    Native { code: i32 }
+}
+
+/// One visible window.
+pub struct WindowInfo {
+    pub id: u32
+    pub layer: i64
+    pub rect: Rect
+    /// True for a window of this app.
+    pub own: bool
+    pub app: str
+    pub title: str
+}
+
+/// One connected display. `scale` is pixels for each point.
+pub struct DisplayInfo { pub id: u32, pub rect: Rect, pub scale: f64, pub name: str }
+
+fn flag(b: bool) -> i32 { if b { 1 } else { 0 } }
+
+fn Mode.code(m: Mode) -> i32 {
+    match m {
+        .Fullscreen => 0
+        .AllDisplays => 1
+        .Display { .. } => 2
+        .Area => 3
+        .Window => 4
+        .WindowId { .. } => 5
+        .Fixed { .. } => 6
+        .Lasso => 7
+        .Ocr => 8
+        .Scroll => 9
+    }
+}
+
+/// The mode name in event payloads.
+pub fn Mode.name(m: Mode) -> str {
+    match m {
+        .Fullscreen => "fullscreen"
+        .AllDisplays => "all"
+        .Display { .. } => "display"
+        .Area | .Fixed { .. } => "area"
+        .Window | .WindowId { .. } => "window"
+        .Lasso => "lasso"
+        .Ocr => "ocr"
+        .Scroll => "scroll"
+    }
+}
+
+/// The mode for a menu or hotkey command id. `capture.timed` is a full-screen capture: the caller sets `delay`.
+pub fn mode_for_command(command: str) -> Option<Mode> {
+    if command.starts_with("capture.display:") {
+        let id = std.num.parse_u32(command[16..command.len()]) ?? 0
+        return if id == 0 { .None } else { .Some(.Display { id }) }
+    }
+    if command == "capture.fullscreen" || command == "capture.timed" { return .Some(.Fullscreen) }
+    if command == "capture.area" { return .Some(.Area) }
+    if command == "capture.window" { return .Some(.Window) }
+    if command == "capture.lasso" { return .Some(.Lasso) }
+    if command == "capture.scroll" { return .Some(.Scroll) }
+    if command == "capture.ocr" { return .Some(.Ocr) }
+    .None
+}
+
+/// The C record for a mode and its options.
+pub fn native_options(mode: Mode, o: Options) -> NativeOptions {
+    let target = match mode { .Display { id } => id, .WindowId { id } => id, _ => 0u32 }
+    let r = match mode { .Fixed { rect } => rect, _ => Rect {} }
+    NativeOptions {
+        x: r.x, y: r.y, w: r.w, h: r.h
+        mode: mode.code(), target
+        delay: std.num.max(o.delay, 0)
+        cursor: flag(o.cursor), shadow: flag(o.shadow), loupe: flag(o.loupe), crosshair: flag(o.crosshair)
+        snap: flag(o.snap), adjust: flag(o.adjust), hide_app: flag(o.hide_app), auto_scroll: flag(o.auto_scroll)
+        max_frames: std.num.max(o.max_frames, 1)
+    }
+}
+
+fn check(code: i32) fails { CaptureError } {
+    if code == 0 { return }
+    if code == -1 { fail .Busy }
+    if code == -2 { fail .NoScreenAccess }
+    if code == -3 { fail .WrongThread }
+    if code == -4 { fail .BadOptions }
+    fail .Native { code }
+}
+
+/// Starts a capture and returns immediately. The result is one event: `capture.done`, `capture.cancel` or
+/// `capture.error`; for `Mode.Scroll` it is `capture.frames` in place of `capture.done`.
+/// Call it on the main thread, while the app's window runner reads events.
+pub fn start(mode: Mode, options: Options) needs { Screen } fails { CaptureError } {
+    check(Screen.start(native_options(mode, options), mode.name(), options.path))?
+}
+
+/// Lets the user choose an area. Posts `area.picked` with `purpose`, or `capture.cancel` with `purpose`.
+pub fn pick_area(purpose: str) needs { Screen } fails { CaptureError } {
+    let n = native_options(.Area, Options { path: "", adjust: true })
+    check(Screen.start(NativeOptions { mode: 10, ..n }, purpose, ""))?
+}
+
+/// Starts a scrolling capture of a known area, without the overlay. `options.path` is the frame folder.
+pub fn scroll_area(rect: Rect, options: Options) needs { Screen } fails { CaptureError } {
+    let n = native_options(.Fixed { rect }, options)
+    check(Screen.scroll_rect(NativeOptions { mode: Mode.Scroll.code(), ..n }, options.path))?
+}
+
+/// Cancels the running capture. It posts `capture.cancel`. Nothing happens when no capture runs.
+pub fn cancel() needs { Screen } fails { CaptureError } { check(Screen.stop(0))? }
+
+/// Ends a scrolling capture and keeps its frames. It cancels every other mode.
+pub fn finish_scroll() needs { Screen } fails { CaptureError } { check(Screen.stop(1))? }
+
+/// True from `start` until the result event.
+pub fn is_active() -> bool needs { Screen } { Screen.active() == 1 }
+
+/// True when automatic scrolling can work (Accessibility permission). Without it, the user scrolls by hand.
+pub fn accessibility() -> bool needs { Screen } { Screen.can_scroll() == 1 }
+
+/// Shows the system request for the Accessibility permission. True when it is already on.
+pub fn request_accessibility() -> bool needs { Screen } { Screen.request_scroll() == 1 }
+
+/// Visible windows, front to back.
+pub fn windows() -> Vec<WindowInfo> needs { Screen } {
+    let buf: Vec<u8> = Vec.filled(16384, 0u8)
+    let n = Screen.windows(mut buf)
+    while n < 0 {
+        buf = Vec.filled((0 - n).to_u64() + 4096, 0u8) // room for a window that opens now
+        n = Screen.windows(mut buf)
+    }
+    parse_windows(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
+}
+
+/// Connected displays, main display first.
+pub fn displays() -> Vec<DisplayInfo> needs { Screen } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Screen.displays(mut buf)
+    while n < 0 {
+        buf = Vec.filled((0 - n).to_u64() + 512, 0u8)
+        n = Screen.displays(mut buf)
+    }
+    parse_displays(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
+}

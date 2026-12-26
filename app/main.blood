@@ -1,0 +1,119 @@
+namespace app
+
+/// Declares the open windows. The runner calls it after each change.
+fn shell_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
+    sh.fd(s.event_fd, Msg.Wake)
+    sh.window_with(Win.Anchor, product_name(), ui.app.WindowSpec {
+        kind: .OverlayHud { size: ui.app.Size { w: 1.0, h: 1.0 }, ignores_mouse: true, visible: false }
+    })
+    if s.launcher { sh.window(Win.Launcher, product_name(), 560.0, if s.screen_ok { 460.0 } else { 570.0 }); sh.on_close(Msg.Close { win: .Launcher }) }
+    if s.history { sh.window(Win.History, "History", 860.0, 620.0); sh.on_close(Msg.Close { win: .History }) }
+    if s.settings_open { sh.window(Win.Settings, "Settings", 620.0, 640.0); sh.on_close(Msg.Close { win: .Settings }) }
+    for e in s.editors {
+        let win = Win.Editor { id: e.id }
+        sh.window_with(win, e.state.name, ui.app.WindowSpec {
+            kind: .Standard { initial_size: ui.app.Size { w: 1180.0, h: 780.0 }, min: .Some(ui.app.Size { w: 920.0, h: 680.0 }) }
+            capacity: 1024
+        })
+        sh.on_close(Msg.Close { win })
+    }
+}
+
+fn draw(w: Win, s: State, mut v: ui.View<Msg>) {
+    match w {
+        .Anchor => {}
+        .Launcher => draw_launcher(s, mut v)
+        .History => draw_history(s, mut v)
+        .Settings => draw_settings(s, mut v)
+        .Editor { id } => for e in s.editors {
+            if e.id == id { v.scope("editor", { (move m: editor.Msg) -> Msg => Msg.Editor { id, msg: m } }) { mut child => editor.draw(e.state, mut child) } }
+        }
+    }
+}
+
+/// Sends new pictures to the windows: editor previews and history thumbnails.
+fn sync_pictures(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.WindowHost, raster.Native } {
+    for e in mut s.editors {
+        let win = Win.Editor { id: e.id }
+        let changed = false
+        let _ = r.with_window(win) { mut w => changed = editor.sync_image(mut e.state, mut w) }
+        if changed { r.invalidate(win); r.wake_now() }
+    }
+    if !s.history {
+        if !s.thumbs.is_empty() { s.thumbs.clear() }
+        return
+    }
+    let fresh: Vec<Thumb> = []
+    for row in s.rows {
+        // A few for each turn, so that the window stays quick.
+        if fresh.len() >= 6 { break }
+        let have = s.thumbs.any { t => t.id == row.id }
+        if row.thumb.is_empty() || have { continue }
+        // A thumbnail that cannot be read gives a row without a picture.
+        let read: Option<raster.Image> = try raster.load(row.thumb)
+        let .Some(img) = move read else { fresh.push(Thumb { id: row.id.clone(), image: ui.ImageId.none(), w: 0.0, h: 0.0 }); continue }
+        let k = std.num.min(96.0 / img.w.to_f32(), 60.0 / img.h.to_f32())
+        let id = ui.ImageId.none()
+        let open = r.with_window(Win.History) { mut w => id = w.upload_image(img.rgba.view_of(), img.w, img.h) }
+        if !open { break }
+        fresh.push(Thumb { id: row.id.clone(), image: id, w: img.w.to_f32() * k, h: img.h.to_f32() * k })
+    }
+    if !fresh.is_empty() { s.thumbs.append_move(move fresh); r.invalidate(Win.History) }
+}
+
+fn start_app(mut s: State, mut c: Core) needs { Mac, Sharing } {
+    let icon: Option<()> = try shell.install_menu(product_name(), [])
+    if icon.is_none() { s.launcher = true; s.notice = "The menu bar icon is not available." }
+    let _ = try shell.set_dock_visible(s.settings.show_dock_icon)
+    s.screen_ok = native.System.screen_access() == 1
+    if !s.screen_ok { s.launcher = true }
+    s.settings.launch_at_login = shell.login_state() == .On
+    apply_keys(mut s)
+    build_menu(s, c)
+    check_secret(mut s)
+    sharing_changed(mut s, c)
+    if s.key_problems.len() > 0 { s.notice = "Some shortcuts are not available. See Settings, Shortcuts." }
+}
+
+/// The work after each pass of the window runner: native events, then requests, pictures and settings.
+pub fn turn(mut r: ui.app.Runner<Win, Msg>, mut s: State, mut c: Core)
+    needs { ui.WindowHost, Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let busy = false
+    while native.next_event() is .Some(e) { busy = true; handle_event(e, mut s, mut c) }
+    for m in std.mem.replace(mut s.todo, []) { busy = true; do_work(m.clone(), mut s, mut c) }
+    serve_editors(mut s, mut c)
+    sync_pictures(mut r, mut s)
+    if s.dirty {
+        s.dirty = false
+        if (try s.settings.save(c.dir)) is .Err(_) { s.notice = "The settings were not saved." }
+    }
+    if busy { r.invalidate_all(); r.wake_now() }
+    if c.quit { r.request_quit() }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, native.Events, native.System, shell.Mac, capture.Screen, record.Recorder, raster.Native, share.Native, std.sys.Host } {
+        let dir = shell.support_dir() catch { NotFound {} => { std.sys.Stdio.eprintln("HOME is not set"); return 1 } }
+        let loaded = shell.Settings.load(dir) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read ${path}"); return 1 } }
+        let history = shell.History.load(dir) catch { std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("Cannot read ${path}"); return 1 } }
+        let s = State { settings: loaded.settings.clone(), event_fd: native.Events.fd() }
+        let c = Core { dir: dir.clone(), history: move history }
+        s.screen_ok = native.System.screen_access() == 1
+        if loaded.broken_copy is .Some(p) { s.notice = "The settings file was damaged. A copy is in ${p}." }
+        // A first start opens the launcher, because a menu bar icon alone is easy to miss.
+        if c.history.len() == 0 { s.launcher = true }
+        let r = ui.app.Runner.open<Win, Msg>()
+        defer r.close()
+        r.set_quit_policy(.Explicit)
+        let started = false
+        while r.next(mut s, shell_windows, draw, on) {
+            if !started { started = true; start_app(mut s, mut c); r.invalidate_all() }
+            turn(mut r, mut s, mut c)
+        }
+        share.unpin_all()
+        share.server_stop()
+        shell.unregister_all_hotkeys()
+        shell.remove_menu()
+        0
+    }
+}

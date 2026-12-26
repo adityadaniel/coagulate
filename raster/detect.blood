@@ -1,0 +1,226 @@
+namespace raster
+
+/// Brightness around the pointer. `x0`, `y0` is its place in the picture.
+priv struct Patch { pub x0: u64, pub y0: u64, pub w: u64, pub h: u64, pub light: Vec<u8> }
+
+priv fn patch(img: Image, at: annotate.Point) -> Option<Patch> {
+    let area = annotate.Rect { x: at.x - 1000.0, y: at.y - 600.0, w: 2000.0, h: 1200.0 }
+    let .Some(s) = touched(area, img.w, img.h) else { return .None }
+    let w = s.x1 - s.x0
+    let h = s.y1 - s.y0
+    let light = Vec.zeroed_u8(w * h)
+    let src = img.rgba.view_of()
+    for y in 0..h {
+        for x in 0..w {
+            let k = ((s.y0 + y) * img.w + s.x0 + x) * 4
+            light[y * w + x] = ((src[k].to_u32() * 77 + src[k + 1].to_u32() * 150 + src[k + 2].to_u32() * 29) >> 8).to_u8()
+        }
+    }
+    .Some(Patch { x0: s.x0, y0: s.y0, w, h, light })
+}
+
+/// The brightness step between columns `x - 1` and `x`.
+priv fn side_step(p: Patch, x: u64, y: u64) -> i32 {
+    if x == 0 || x >= p.w { return 0 }
+    gap(p.light[y * p.w + x].to_i32(), p.light[y * p.w + x - 1].to_i32())
+}
+
+/// The brightness step between rows `y - 1` and `y`.
+priv fn down_step(p: Patch, x: u64, y: u64) -> i32 {
+    if y == 0 || y >= p.h { return 0 }
+    gap(p.light[y * p.w + x].to_i32(), p.light[(y - 1) * p.w + x].to_i32())
+}
+
+priv const EDGE: i32 = 7
+priv const INK: i32 = 36
+
+/// A vertical edge at column `x` from row `top` to row `bottom`.
+@derive(Copy) priv struct Side { pub x: u64, pub top: u64, pub bottom: u64 }
+
+priv fn side_at(p: Patch, x: u64, y: u64) -> Option<Side> {
+    if side_step(p, x, y) < EDGE { return .None }
+    let top = y
+    while top > 0 && side_step(p, x, top - 1) >= EDGE { top = top - 1 }
+    let bottom = y
+    while bottom + 1 < p.h && side_step(p, x, bottom + 1) >= EDGE { bottom = bottom + 1 }
+    if bottom - top < 6 { return .None }
+    .Some(Side { x, top, bottom })
+}
+
+/// Looks for a horizontal edge near row `y` that covers most of the columns between the two sides.
+priv fn level_edge(p: Patch, left: u64, right: u64, from: u64, to: u64, up: bool) -> Option<u64> {
+    let inset = std.num.min((right - left) / 4, 28)
+    let n = to - from
+    for i in 0..n + 1 {
+        let y = if up { to - i } else { from + i }
+        let hit: u64 = 0
+        let all: u64 = 0
+        let x = left + inset
+        while x < right - inset {
+            if down_step(p, x, y) >= EDGE { hit = hit + 1 }
+            all = all + 1
+            x = x + 2
+        }
+        if all > 0 && hit * 100 >= all * 85 { return .Some(y) }
+    }
+    .None
+}
+
+/// True when a horizontal edge continues outside the columns `left..right`.
+priv fn edge_goes_on(p: Patch, left: u64, right: u64, y: u64) -> bool {
+    for i in 3..7u64 {
+        if left >= i && down_step(p, left - i, y) >= EDGE { return true }
+        if right + i < p.w && down_step(p, right + i, y) >= EDGE { return true }
+    }
+    false
+}
+
+/// Boxes with visible edges around the point: buttons, fields, cards, images.
+priv fn boxes(p: Patch, px: u64, py: u64) -> Vec<annotate.Rect> {
+    let lefts: Vec<Side> = []
+    let rights: Vec<Side> = []
+    let x = px + 1
+    while x > 0 && lefts.len() < 60 {
+        x = x - 1
+        if side_at(p, x, py) is .Some(s) { lefts.push(s) }
+    }
+    x = px + 1
+    while x < p.w && rights.len() < 60 {
+        if side_at(p, x, py) is .Some(s) { rights.push(s) }
+        x = x + 1
+    }
+    let out: Vec<annotate.Rect> = []
+    for l in lefts {
+        for r in rights {
+            if r.x - l.x < 12 { continue }
+            if gap(l.top.to_i32(), r.top.to_i32()) > 6 || gap(l.bottom.to_i32(), r.bottom.to_i32()) > 6 { continue }
+            // Round corners make the sides shorter than the box, so look a little farther out.
+            let high = std.num.min(l.top, r.top)
+            let low = std.num.max(l.bottom, r.bottom)
+            let far = std.num.min((low - high) / 2 + 24, 60)
+            let .Some(top) = level_edge(p, l.x, r.x, if high > far { high - far } else { 0 }, high + 3, true) else { continue }
+            let .Some(bottom) = level_edge(p, l.x, r.x, std.num.max(low, 3) - 3, std.num.min(low + far, p.h - 1), false) else { continue }
+            // Letters in a button also have side edges, but there the edge of the button goes on past them.
+            if high > top + 4 && edge_goes_on(p, l.x, r.x, top) { continue }
+            if bottom < top + 14 || r.x < l.x + 14 || top > py || bottom <= py { continue }
+            out.push(annotate.Rect { x: l.x.to_f64(), y: top.to_f64(), w: (r.x - l.x).to_f64(), h: (bottom - top).to_f64() })
+        }
+    }
+    out
+}
+
+priv fn row_ink(p: Patch, y: u64, from: u64, to: u64) -> bool {
+    for x in from..to { if side_step(p, x, y) >= INK { return true } }
+    false
+}
+
+priv fn column_ink(p: Patch, x: u64, from: u64, to: u64) -> bool {
+    for y in from..to { if side_step(p, x, y) >= INK { return true } }
+    false
+}
+
+/// The line of text under the point, in the columns and rows of `room`.
+priv fn text_line(p: Patch, px: u64, py: u64, room: Span2) -> Option<annotate.Rect> {
+    let from = std.num.max(room.x0, if px > 160 { px - 160 } else { 0 })
+    let to = std.num.min(room.x1, px + 160)
+    let y = py
+    // The point can be just above or below the letters.
+    let k: u64 = 0
+    while !row_ink(p, y, from, to) {
+        k = k + 1
+        if k > 8 { return .None }
+        if py + k < room.y1 && row_ink(p, py + k, from, to) { y = py + k } else if py >= room.y0 + k { y = py - k }
+    }
+    let top = y
+    let bottom = y + 1
+    while top > room.y0 && row_ink(p, top - 1, from, to) { top = top - 1 }
+    while bottom < room.y1 && row_ink(p, bottom, from, to) { bottom = bottom + 1 }
+    let tall = bottom - top
+    if tall < 5 || tall > 160 { return .None }
+    // Words in a line are near each other; columns and buttons are farther apart.
+    let space = tall * 5 / 4 + 2
+    let near: Option<u64> = .None
+    for i in 0..space {
+        if px + i < room.x1 && column_ink(p, px + i, top, bottom) {
+            near = .Some(px + i)
+            break
+        }
+        if px >= room.x0 + i && column_ink(p, px - i, top, bottom) {
+            near = .Some(px - i)
+            break
+        }
+    }
+    let .Some(start) = near else { return .None }
+    let left = start
+    let x = start
+    while x > room.x0 && left - x < space {
+        x = x - 1
+        if column_ink(p, x, top, bottom) { left = x }
+    }
+    let right = start + 1
+    x = start + 1
+    while x < room.x1 && x - right < space {
+        if column_ink(p, x, top, bottom) { right = x + 1 }
+        x = x + 1
+    }
+    // The first look used a limited width; the full line can have taller letters.
+    while top > room.y0 && row_ink(p, top - 1, left, right) { top = top - 1 }
+    while bottom < room.y1 && row_ink(p, bottom, left, right) { bottom = bottom + 1 }
+    if right - left < 6 || bottom - top > 160 { return .None }
+    let pad: u64 = 2
+    let x0 = std.num.max(left, room.x0 + pad) - pad
+    let y0 = std.num.max(top, room.y0 + pad) - pad
+    .Some(annotate.Rect {
+        x: x0.to_f64(),
+        y: y0.to_f64(),
+        w: (std.num.min(right + pad, room.x1) - x0).to_f64(),
+        h: (std.num.min(bottom + pad, room.y1) - y0).to_f64(),
+    })
+}
+
+priv fn by_area(a: annotate.Rect, b: annotate.Rect) -> std.Ordering {
+    if a.w * a.h < b.w * b.h { .Less } else if a.w * a.h > b.w * b.h { .Greater } else { .Equal }
+}
+
+/// Finds likely interface rectangles that contain the point, smallest first: the line of text, then
+/// the button, field or card around it. An empty list means that there is nothing clear to snap to.
+pub fn detect_rects(img: Image, at: annotate.Point) -> Vec<annotate.Rect> {
+    if !(at.x >= 0.0 && at.y >= 0.0 && at.x < img.w.to_f64() && at.y < img.h.to_f64()) { return [] }
+    let .Some(p) = patch(img, at) else { return [] }
+    let px = at.x.to_u64() - p.x0
+    let py = at.y.to_u64() - p.y0
+    let found = boxes(p, px, py)
+    found.sort_by { (a: annotate.Rect, b: annotate.Rect) -> std.Ordering => by_area(a, b) }
+    let room = Span2 { x0: 0, y0: 0, x1: p.w, y1: p.h }
+    if found.len() > 0 {
+        let b = found[0]
+        // Stay inside the border line.
+        if b.w >= 14.0 && b.h >= 14.0 {
+            room = Span2 { x0: b.x.to_u64() + 3, y0: b.y.to_u64() + 3, x1: (b.x + b.w).to_u64() - 3, y1: (b.y + b.h).to_u64() - 3 }
+        }
+    }
+    if px >= room.x0 && px < room.x1 && py >= room.y0 && py < room.y1 {
+        if text_line(p, px, py, room) is .Some(t) {
+            // Solid parts of letters are not boxes.
+            found.retain { r => r.x + 1.0 < t.x || r.y + 1.0 < t.y || r.x + r.w > t.x + t.w + 1.0 || r.y + r.h > t.y + t.h + 1.0 }
+            found.push(t)
+        }
+    }
+    found.sort_by { (a: annotate.Rect, b: annotate.Rect) -> std.Ordering => by_area(a, b) }
+    let out: Vec<annotate.Rect> = []
+    for r in found {
+        // A border line gives an inner and an outer box; keep the outer one.
+        if out.len() > 0 {
+            let q = out[out.len() - 1]
+            let same = std.f64.abs(q.x - r.x) <= 4.0 && std.f64.abs(q.y - r.y) <= 4.0
+                && std.f64.abs(q.x + q.w - r.x - r.w) <= 4.0 && std.f64.abs(q.y + q.h - r.y - r.h) <= 4.0
+            if same { let _ = out.try_pop() }
+        }
+        out.push(r)
+    }
+    for r in mut out {
+        r.x = r.x + p.x0.to_f64()
+        r.y = r.y + p.y0.to_f64()
+    }
+    out
+}

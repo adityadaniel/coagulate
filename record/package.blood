@@ -1,0 +1,20 @@
+Package {
+    name: "record"
+    version: "0.1.0"
+    deps: [Dep { name: "native", allow_ffi: true }]
+    ffi: Ffi {
+        symbols: ["bs_record_*"]
+        macos: Link {
+            c_sources: [
+                "csrc/bs_record_math.c", "csrc/bs_record_mix.c", "csrc/bs_record_gif.c"
+                "csrc/bs_record_draw.m", "csrc/bs_record_engine.m", "csrc/bs_record_live.m"
+                "csrc/bs_record_panels.m", "csrc/bs_record_export.m", "csrc/bs_record_rig.m"
+            ]
+            c_flags: ["-fobjc-arc", "-Wno-deprecated-declarations"]
+            frameworks: [
+                "AppKit", "Foundation", "CoreGraphics", "CoreMedia", "CoreVideo", "QuartzCore"
+                "AVFoundation", "ScreenCaptureKit", "ImageIO", "ApplicationServices", "UniformTypeIdentifiers"
+            ]
+        }
+    }
+}

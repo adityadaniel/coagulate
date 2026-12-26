@@ -1,0 +1,371 @@
+namespace shell
+
+fn when() -> std.time.DateTime { std.time.at_offset(std.time.Timestamp { ns: 1798287249000000000 }, 7 * 3600) }
+fn parts() -> NameParts { NameParts { app: "Safari", mode: "area", n: 7, w: 640, h: 480, when: when() } }
+
+test "shortcut text, code and symbols" {
+    let s = Shortcut.parse(" Cmd + SHIFT+4 ")?
+    assert s.code == 21
+    assert s.mods == MOD_CMD | MOD_SHIFT
+    assert s.text() == "shift+cmd+4"
+    assert s.symbols() == "⇧⌘4"
+    assert Shortcut.parse("⌃+⌥+left")?.symbols() == "⌃⌥←"
+    assert Shortcut.parse("option+esc")? == Shortcut.parse("alt+escape")?
+    assert Shortcut.parse("ctrl+plus")?.text() == "ctrl+="
+    assert Shortcut.parse("ctrl+\\")?.code == 42
+}
+
+test "each key name goes to a code and back" {
+    let codes: Vec<u32> = []
+    for i in 0..CHAR_KEYS.len() { codes.push(CHAR_CODES[i]) }
+    for key in named_keys() { codes.push(key.code) }
+    assert codes.len() == 81
+    for i in 0..codes.len() {
+        for j in 0..i { assert codes[i] != codes[j] }
+        let s = Shortcut { code: codes[i], mods: MOD_CTRL }
+        assert Shortcut.parse(s.text())? == s
+    }
+}
+
+fn parse_error(text: str) -> Option<ShortcutError> {
+    match try parse_checked(text) { .Ok(_) => .None, .Err(e) => .Some(e.clone()) }
+}
+
+test "bad shortcuts say why" {
+    assert parse_error("  ") == .Some(ShortcutError.Empty)
+    assert parse_error("cmd+shift") == .Some(ShortcutError.NoKey)
+    assert parse_error("cmd++") == .Some(ShortcutError.NoKey)
+    assert parse_error("cmd+a+b") == .Some(ShortcutError.ManyKeys)
+    assert parse_error("cmd+wow") == .Some(ShortcutError.UnknownKey { name: "wow" })
+    assert parse_error("shift+a") == .Some(ShortcutError.NeedsModifier)
+    assert parse_error("a") == .Some(ShortcutError.NeedsModifier)
+    assert parse_error("f6").is_none()
+}
+
+test "recorded payload" {
+    assert Shortcut.from_payload("21\t3")?.text() == "shift+cmd+4"
+    assert (try Shortcut.from_payload("21\t0")).is_err()
+    assert (try Shortcut.from_payload("x")).is_err()
+    assert (try Shortcut.from_payload("70000\t1")).is_err()
+}
+
+test "default bindings are good and keep away from the macOS screenshot keys" {
+    let list = default_bindings()
+    assert check_bindings(list).is_empty()
+    for b in list {
+        let s = Shortcut.parse(b.shortcut)?
+        assert s.mods & MOD_CMD == 0
+    }
+}
+
+test "duplicates are found in different spellings" {
+    let list = [
+        Binding { command: "a", shortcut: "cmd+shift+4" }
+        Binding { command: "b", shortcut: "shift+command+4" }
+        Binding { command: "c", shortcut: "" }
+        Binding { command: "d", shortcut: "x" }
+    ]
+    let bad = check_bindings(list)
+    assert bad.len() == 2
+    assert bad[0].command == "b"
+    assert bad[0].fault == BindingFault.Duplicate { other: "a" }
+    assert bad[0].message() == "⇧⌘4 is also the shortcut of \"a\"."
+    assert bad[1].fault == BindingFault.Bad { error: .NeedsModifier }
+}
+
+test "file name tokens" {
+    assert file_name("{app} {mode} {date} {time} #{n} {w}x{h}", parts()) == "Safari area 2026-12-26 19.14.09 #7 640x480"
+    assert file_name("{what} {app", parts()) == "{what} {app"
+    assert file_name("{{n}}", parts()) == "{7}"
+    assert file_name("{app}", NameParts { app: "{n}", ..parts() }) == "{n}"
+    assert file_name("{app}", NameParts { app: "", ..parts() }) == "Screen"
+}
+
+test "file names are safe" {
+    assert safe_name("a/b:c\\d*?\"<>|") == "a-b-c-d------"
+    assert safe_name("../../etc") == "-..-etc"
+    assert safe_name("  .hidden. ") == "hidden"
+    assert safe_name("a\n\tb") == "a b"
+    assert safe_name("...") == "Capture"
+    assert safe_name("") == "Capture"
+    let long = std.text.repeat("é", 300)
+    let cut = safe_name(long)
+    assert cut.len() == 200
+    assert cut.ends_with("é")
+}
+
+test "a free path does not overwrite" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s")?
+        assert unique_path("/s", "a", "png")? == "/s/a.png"
+        std.sys.write_text("/s/a.png", "1")?
+        assert unique_path("/s", "a", "png")? == "/s/a 2.png"
+        std.sys.write_text("/s/a 2.png", "2")?
+        assert unique_path("/s", "a", "png")? == "/s/a 3.png"
+        assert unique_path("/s", "a", "jpg")? == "/s/a.jpg"
+        let s = Settings.defaults()
+        s.naming = "shot {n}"
+        assert s.next_path("/new/deep", parts(), "png")? == "/new/deep/shot 1.png"
+        assert s.next_path("/new/deep", parts(), "png")? == "/new/deep/shot 2.png"
+        assert std.sys.Fs.exists("/new/deep")?
+    }
+}
+
+test "local time uses the time zone of the Mac" {
+    provide { std.sys.Clock.Live } {
+        let t = std.sys.Clock.wall()
+        let want = std.time.at_offset(t, std.sys.Clock.zone_offset(t)?)
+        let got = now()?
+        assert got.date == want.date
+        assert time_text(got)[0..5] == time_text(want)[0..5]
+    }
+}
+
+test "settings go to JSON and back" {
+    let s = Settings.defaults()
+    s.format = .Jpg
+    s.jpeg_quality = 55
+    s.record.microphone = true
+    s.gif.fps = 20
+    s.upload.endpoint = "https://files.example.test/up"
+    s.set_shortcut("capture.area", "cmd+alt+a")
+    s.set_shortcut("record.toggle", "")
+    let back = Settings.from_json(s.to_json())?
+    assert back == s
+    assert back.shortcut_of("capture.area") == "cmd+alt+a"
+    assert back.shortcut_of("record.toggle") == ""
+}
+
+test "missing, wrong and unknown fields" {
+    let s = Settings.from_json(r#"{"format":"jpg","jpeg_quality":900,"sounds":"loud","timer_seconds":-4,"naming":"  ","record":{"fps":60,"new":1},"gif":7,"hotkeys":[{"command":"capture.area","shortcut":"ctrl+shift+1"},{"bad":1}],"future":{"a":[1,2]}}"#)?
+    assert s.format == .Jpg
+    assert s.jpeg_quality == 100
+    assert s.sounds
+    assert s.timer_seconds == 5
+    assert s.naming == Settings.defaults().naming
+    assert s.record.fps == 60
+    assert s.record.clicks
+    assert s.gif == GifOptions {}
+    assert s.shortcut_of("capture.area") == "ctrl+shift+1"
+    // The default of this command is taken by the user, so it stays without a shortcut.
+    assert s.shortcut_of("capture.fullscreen") == ""
+    assert s.shortcut_of("capture.window") == "ctrl+shift+3"
+    assert s.extra.len() == 1
+    assert s.to_json().contains("\"future\"")
+    let again = Settings.from_json(s.to_json())?
+    assert again.to_json() == s.to_json()
+    assert again.extra[0].raw.contains("[")
+    assert (try Settings.from_json("[1]")).is_err()
+    assert (try Settings.from_json("{\"sounds\":true")).is_err()
+    assert (try Settings.from_json("")).is_err()
+}
+
+test "settings file: first start, save, and a broken file" {
+    provide { std.sys.MemFs } {
+        let first = Settings.load("/app")?
+        assert first.settings == Settings.defaults()
+        assert first.broken_copy.is_none()
+        let s = Settings.defaults()
+        s.timer_seconds = 9
+        s.save("/app")?
+        assert Settings.load("/app")?.settings.timer_seconds == 9
+        for n in 1..=2 {
+            std.sys.write_text("/app/settings.json", "{ broken ${n}")?
+            let got = Settings.load("/app")?
+            assert got.settings == Settings.defaults()
+            assert got.broken_copy == .Some("/app/settings.broken-${n}.json")
+            assert std.sys.Fs.read_text("/app/settings.broken-${n}.json")? == "{ broken ${n}"
+        }
+    }
+}
+
+test "settings on a real disk are private and leave no temporary file" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-shell")?
+        defer t.close_quiet()
+        let dir = t.join("a b/Coagulate")?
+        Settings.defaults().save(dir)?
+        Settings.defaults().save(dir)?
+        let list = std.sys.Fs.list(dir)?
+        assert list.len() == 1
+        assert list[0].name == "settings.json"
+        assert (std.sys.Fs.stat(settings_path(dir))?.mode & 511u16) == 384u16
+        assert Settings.load(dir)?.settings == Settings.defaults()
+    }
+}
+
+test "home folder" {
+    provide { std.sys.Env.Test } {
+        std.sys.Env.Test.set("HOME", "/Users/me")
+        assert support_dir()? == "/Users/me/Library/Application Support/Coagulate"
+        assert Settings.defaults().save_dir()? == "/Users/me/Pictures/Coagulate"
+        assert expand_home("/tmp/~x")? == "/tmp/~x"
+    }
+}
+
+fn shot(path: str, app: str, time_ms: i64) -> Entry { Entry { path: path.clone(), app: app.clone(), mode: "area", time_ms, w: 10, h: 20 } }
+
+test "history adds, sorts, finds and loads again" {
+    provide { std.sys.MemFs } {
+        let h = History.load("/app")?
+        let a = h.add(shot("/p/one.png", "Safari", 1000))?
+        let b = h.add(Entry { kind: .Video, ocr: "Total ÉCLAIR price\n42 USD", tags: ["work"], ..shot("/p/two.mp4", "Notes", 3000) })?
+        let c = h.add(Entry { kind: .Gif, link: "https://x.test/abc", ..shot("/p/three.gif", "Safari", 2000) })?
+        assert [e.id.clone() for e in h.all()] == [b.clone(), c.clone(), a.clone()]
+        assert h.search("safari").len() == 2
+        assert h.search("SAFARI abc").len() == 1
+        assert h.search("price notes éclair work").len() == 1
+        assert h.search("price safari").is_empty()
+        assert h.search("", .Only { kind: .Video }, 5)[0].id == b
+        assert h.search("safari", .Only { kind: .Video }, 5).is_empty()
+        assert h.search("", .All, 2).len() == 2
+        assert h.search("1970-01-01 10x20").len() == 3
+        assert h.set_link(a, "https://y.test/1")?
+        assert h.set_ocr(a, "hello")?
+        assert !h.set_ocr("nope", "hello")?
+        let again = History.load("/app")?
+        assert again.all() == h.all()
+        assert again.search("hello y.test").len() == 1
+        // Ids are not used again.
+        assert again.remove(b, false)? == Removed.EntryOnly
+        assert again.add(shot("/p/four.png", "", 9))? == "4"
+    }
+}
+
+test "history deletes only its own files" {
+    provide { std.sys.MemFs } {
+        let h = History.load("/app")?
+        std.sys.Fs.make_dir_all(h.captures_dir())?
+        std.sys.Fs.make_dir_all(h.thumbs_dir())?
+        std.sys.Fs.make_dir_all("/user")?
+        let ours = "/app/captures/a.png"
+        let sneaky = "/app/captures/../../user/keep.png"
+        for p in [ours.clone(), "/user/keep.png", "/app/thumbs/1.png"] { std.sys.write_text(p, "x")? }
+        let a = h.add(Entry { thumb: "/app/thumbs/1.png", ..shot(ours, "", 1) })?
+        let b = h.add(shot("/user/keep.png", "", 2))?
+        let c = h.add(shot(sneaky, "", 3))?
+        assert h.thumb_path(a) == "/app/thumbs/1.png"
+        assert h.remove(b, true)? == Removed.FileNotOurs
+        assert h.remove(c, true)? == Removed.FileNotOurs
+        assert std.sys.Fs.exists("/user/keep.png")?
+        assert h.remove(a, true)? == Removed.FileToo
+        assert !std.sys.Fs.exists(ours)?
+        assert !std.sys.Fs.exists("/app/thumbs/1.png")?
+        assert h.remove(a, true)? == Removed.NotKnown
+    }
+}
+
+test "history prune and missing files" {
+    provide { std.sys.MemFs } {
+        let h = History.load("/app")?
+        std.sys.Fs.make_dir_all(h.captures_dir())?
+        for i in 0..6 {
+            let p = "/app/captures/${i}.png"
+            if i != 5 { std.sys.write_text(p, "x")? }
+            let _ = h.add(shot(p, "", i.to_i64()))?
+        }
+        assert is_missing(h.all()[0])
+        assert h.prune(10)? == 0
+        assert h.prune(4)? == 2
+        assert h.len() == 4
+        assert !std.sys.Fs.exists("/app/captures/0.png")?
+        assert std.sys.Fs.exists("/app/captures/2.png")?
+        assert h.forget_missing()? == 1
+        assert History.load("/app")?.len() == 3
+    }
+}
+
+test "a broken index is kept and its good rows are used" {
+    provide { std.sys.MemFs } {
+        let h = History.load("/app")?
+        for i in 1..=3 { let _ = h.add(shot("/p/${i}.png", "App ${i}", i.to_i64()))? }
+        let whole = std.sys.Fs.read_text("/app/history.json")?
+        // The file ends in the middle of the last row, as after a full disk.
+        let cut = whole[0..whole.len() - 30].clone()
+        std.sys.write_text("/app/history.json", cut)?
+        let got = History.load("/app")?
+        assert got.len() == 2
+        assert got.broken_copy == .Some("/app/history.broken-1.json")
+        assert std.sys.Fs.read_text("/app/history.broken-1.json")? == cut
+        assert History.load("/app")?.len() == 2
+        std.sys.write_text("/app/history.json", "not json")?
+        assert History.load("/app")?.len() == 0
+        // One bad row does not lose the others.
+        std.sys.write_text("/app/history.json", r#"{"next":9,"entries":[{"id":"1","path":"/a","kind":"new-kind"},5,{"id":"2","path":"/b"}]}"#)?
+        let some = History.load("/app")?
+        assert some.len() == 2
+        assert some.broken_copy.is_some()
+        assert some.add(shot("/c", "", 1))? == "9"
+    }
+}
+
+test "menu data and the standard menu" {
+    let rows = standard_menu(default_bindings(), [MenuDisplay { id: 1, name: "A" }, MenuDisplay { id: 7, name: "B" }], [MenuRecent { title: "x \"y\"", thumb: "/t.png" }], true)
+    let json = menu_json(rows)?
+    let doc = std.json.Cursor.new(json)
+    assert doc.index(0)?.field("command")?.as_str()? == "capture.area"
+    assert doc.index(0)?.field("key")?.as_u64()? == 50
+    assert doc.index(0)?.field("mods")?.as_u64()? == (MOD_CTRL | MOD_SHIFT).to_u64()
+    assert json.contains("capture.display:7")
+    assert json.contains("Stop Recording")
+    assert json.contains("open.recent:0")
+    assert (try menu_json([MenuItem { shortcut: "cmd+wow", ..item("a", "b") }])).is_err()
+    assert elapsed_text(65999) == "1:05"
+    assert elapsed_text(3723000) == "1:02:03"
+}
+
+test "macOS hotkeys: register, replace, conflict and remove" {
+    provide { Mac } {
+        let far = "ctrl+alt+shift+cmd+f19"
+        let bad = register_hotkeys([Binding { command: "a", shortcut: far.clone() }, Binding { command: "b", shortcut: "ctrl+alt+shift+cmd+f18" }, Binding { command: "c", shortcut: "x" }])
+        assert bad.len() == 1
+        assert bad[0].command == "c"
+        assert Mac.hotkey_count() == 2
+        match try set_hotkey("b", far) {
+            .Ok(_) => assert false
+            .Err(p) => assert p.fault == BindingFault.UsedHere
+        }
+        assert Mac.hotkey_count() == 2
+        set_hotkey("b", "ctrl+alt+shift+cmd+f17")?
+        set_hotkey("a", "ctrl+alt+shift+cmd+f18")?
+        assert Mac.hotkey_count() == 2
+        set_hotkey("a", "")?
+        unregister_hotkey("b")
+        assert Mac.hotkey_count() == 0
+    }
+}
+
+fn why(r: Result<(), ShellError>) -> str { match r { .Ok(_) => "", .Err(e) => e.text.clone() } }
+
+test "macOS calls give clear errors" {
+    provide { Mac } {
+        assert login_state() == .NotInBundle
+        assert why(try set_launch_at_login(true)).contains("app bundle")
+        assert why(try play_sound("No Such Sound", true)).contains("No Such Sound")
+        play_sound("No Such Sound", false)?
+        assert why(try reveal("/no/such/file.png")).contains("file.png")
+        assert why(try open_file("/no/such/file.png")).contains("file.png")
+        assert why(try open_url("file:///etc/hosts")).contains("not a link")
+        assert why(try open_url("javascript:1")).contains("not a link")
+        assert why(try show_recording(5)).contains("not installed")
+        let set: Option<()> = try set_menu([item("a", "b")])
+        assert set.is_none()
+    }
+}
+
+test "a failed save does not change the history in memory" {
+    provide { std.sys.Host } {
+        let t = std.r#test.TempDir.with_prefix("bs-shell")?
+        defer t.close_quiet()
+        let h = History.load(t.join("x")?)?
+        let id = h.add(shot("/p/1.png", "", 1))?
+        // A folder in the place of the index stops the rename.
+        std.sys.Fs.remove(history_path(t.join("x")?))?
+        std.sys.Fs.make_dir_all("${history_path(t.join("x")?)}/block")?
+        assert (try h.add(shot("/p/2.png", "", 2))).is_err()
+        assert (try h.remove(id, true)).is_err()
+        assert h.len() == 1
+        assert h.get(id).is_some()
+        assert std.sys.Fs.list(t.join("x")?)?.len() == 1
+    }
+}

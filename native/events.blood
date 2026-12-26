@@ -1,0 +1,46 @@
+namespace native
+
+/// The process-wide event queue in `csrc/bs_event.m`.
+pub extern service Events {
+    fn fd() -> i32 = "bs_event_fd";
+    fn next(mut buf: [u8]) -> i64 = "bs_event_next";
+    fn post(text: [u8]) -> i32 = "bs_event_post";
+}
+
+/// One native event: a kind such as `hotkey`, and its payload (tab-separated fields).
+pub struct Event { pub kind: str, pub payload: str }
+
+/// Splits `kind<TAB>payload`.
+pub fn parse_event(line: str) -> Event {
+    let at = line.find("\t") ?? line.len()
+    if at == line.len() { return Event { kind: line.clone(), payload: "" } }
+    Event { kind: line[0..at].clone(), payload: line[at + 1..line.len()].clone() }
+}
+
+/// Takes the next event, or `.None` when the queue is empty.
+pub fn next_event() -> Option<Event> needs { Events } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Events.next(mut buf)
+    if n < 0 {
+        buf = Vec.filled((0 - n).to_u64(), 0u8)
+        n = Events.next(mut buf)
+    }
+    if n <= 0 { return .None }
+    let line = std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()])
+    .Some(parse_event(line))
+}
+
+test "events keep order and payload" {
+    provide { Events } {
+        assert Events.fd() >= 0
+        let _ = Events.post("hotkey\tarea")
+        let _ = Events.post("quit")
+        let .Some(a) = next_event() else { assert false; return }
+        assert a.kind == "hotkey"
+        assert a.payload == "area"
+        let .Some(b) = next_event() else { assert false; return }
+        assert b.kind == "quit"
+        assert b.payload == ""
+        assert next_event().is_none()
+    }
+}

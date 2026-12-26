@@ -1,0 +1,5 @@
+.blood/
+*.o
+*.dylib
+build/
+.DS_Store

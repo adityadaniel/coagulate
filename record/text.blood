@@ -1,0 +1,136 @@
+namespace record
+
+// Options as `key=value` lines, so that an app can keep them in its settings.
+
+priv fn hex_color(c: u32) -> str {
+    let digits = "0123456789abcdef"
+    let out = ""
+    for i in 0..6u32 {
+        let at = ((c >> (20 - i * 4)) & 15).to_u64()
+        out.push(digits[at..at + 1])
+    }
+    out
+}
+
+priv fn parse_color(s: str) -> Option<u32> {
+    if s.len() != 6 { return .None }
+    let n = 0u32
+    for i in 0..6u64 {
+        let b = s.byte(i)
+        let d = if b >= 48 && b <= 57 { b - 48 } else if b >= 97 && b <= 102 { b - 87 } else if b >= 65 && b <= 70 { b - 55 } else { return .None }
+        n = n * 16 + d.to_u32()
+    }
+    .Some(n)
+}
+
+pub fn Codec.name(c: Codec) -> str { match c { .H264 => "h264", .Hevc => "hevc" } }
+pub fn CamShape.name(s: CamShape) -> str { match s { .Circle => "circle", .Rounded => "rounded" } }
+pub fn Corner.name(c: Corner) -> str {
+    match c { .TopLeft => "top-left", .TopRight => "top-right", .BottomLeft => "bottom-left", .BottomRight => "bottom-right" }
+}
+
+/// Writes the settings of a recording. The path and the target are not settings, so they stay out.
+pub fn options_text(o: Options) -> str {
+    let w = o.webcam
+    let e = o.effects
+    let lines: Vec<str> = [
+        "fps=${o.fps}", "codec=${o.codec.name()}", "quality=${o.quality}", "retina=${o.retina}", "cursor=${o.cursor}"
+        "system_audio=${o.system_audio}", "microphone=${o.microphone}", "mic_device=${o.mic_device}"
+        "hide_app=${o.hide_app}", "controls=${o.controls}"
+        "webcam=${w.on}", "webcam.device=${w.device}", "webcam.corner=${w.corner.name()}", "webcam.shape=${w.shape.name()}"
+        "webcam.size=${w.size}", "webcam.margin=${w.margin}", "webcam.border=${w.border}"
+        "webcam.border_color=${hex_color(w.border_color)}", "webcam.mirror=${w.mirror}", "webcam.preview=${w.preview}"
+        "halo=${e.halo}", "halo.color=${hex_color(e.halo_color)}", "halo.radius=${e.halo_radius}"
+        "clicks=${e.clicks}", "clicks.left=${hex_color(e.left_color)}", "clicks.right=${hex_color(e.right_color)}"
+        "clicks.radius=${e.ripple_radius}", "clicks.ms=${e.ripple_ms}", "keys=${e.keys}"
+    ]
+    std.text.join(lines, "\n")
+}
+
+/// Reads `options_text`. A missing key keeps its default. An unknown key or a bad value fails.
+pub fn parse_options(text: str) -> Options fails { RecordError } {
+    let o = Options {}
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        let at = line.find("=") ?? line.len()
+        if at == line.len() { fail RecordError { message: "This recording option has no value: $line" } }
+        let key = line[0..at].trim()
+        let v = line[at + 1..line.len()].trim()
+        if !set_option(mut o, key, v) { fail RecordError { message: "This recording option is not valid: $line" } }
+    }
+    o
+}
+
+priv fn put_bool(mut to: bool, v: str) -> bool {
+    if v == "true" { to = true; return true }
+    if v == "false" { to = false; return true }
+    false
+}
+
+priv fn put_u32(mut to: u32, v: str) -> bool {
+    let n = try { std.num.parse_u64(v)? } catch { std.Malformed { .. } | std.Overflow { .. } => return false }
+    if n > 0xFFFFFFFF { return false }
+    to = n.to_u32()
+    true
+}
+
+priv fn put_f64(mut to: f64, v: str) -> bool {
+    let n = try { std.num.parse_f64(v)? } catch { std.Malformed { .. } => return false }
+    to = n
+    true
+}
+
+priv fn put_color(mut to: u32, v: str) -> bool {
+    if parse_color(v) is .Some(c) { to = c; return true }
+    false
+}
+
+priv fn put_codec(mut to: Codec, v: str) -> bool {
+    for c in [Codec.H264, Codec.Hevc] { if c.name() == v { to = c; return true } }
+    false
+}
+
+priv fn put_corner(mut to: Corner, v: str) -> bool {
+    for c in [Corner.TopLeft, Corner.TopRight, Corner.BottomLeft, Corner.BottomRight] { if c.name() == v { to = c; return true } }
+    false
+}
+
+priv fn put_shape(mut to: CamShape, v: str) -> bool {
+    for c in [CamShape.Circle, CamShape.Rounded] { if c.name() == v { to = c; return true } }
+    false
+}
+
+priv fn set_option(mut o: Options, key: str, v: str) -> bool {
+    match key {
+        "fps" => put_u32(mut o.fps, v)
+        "codec" => put_codec(mut o.codec, v)
+        "quality" => put_u32(mut o.quality, v)
+        "retina" => put_bool(mut o.retina, v)
+        "cursor" => put_bool(mut o.cursor, v)
+        "system_audio" => put_bool(mut o.system_audio, v)
+        "microphone" => put_bool(mut o.microphone, v)
+        "mic_device" => { o.mic_device = v.clone(); true }
+        "hide_app" => put_bool(mut o.hide_app, v)
+        "controls" => put_bool(mut o.controls, v)
+        "webcam" => put_bool(mut o.webcam.on, v)
+        "webcam.device" => { o.webcam.device = v.clone(); true }
+        "webcam.corner" => put_corner(mut o.webcam.corner, v)
+        "webcam.shape" => put_shape(mut o.webcam.shape, v)
+        "webcam.size" => put_f64(mut o.webcam.size, v)
+        "webcam.margin" => put_f64(mut o.webcam.margin, v)
+        "webcam.border" => put_f64(mut o.webcam.border, v)
+        "webcam.border_color" => put_color(mut o.webcam.border_color, v)
+        "webcam.mirror" => put_bool(mut o.webcam.mirror, v)
+        "webcam.preview" => put_bool(mut o.webcam.preview, v)
+        "halo" => put_bool(mut o.effects.halo, v)
+        "halo.color" => put_color(mut o.effects.halo_color, v)
+        "halo.radius" => put_f64(mut o.effects.halo_radius, v)
+        "clicks" => put_bool(mut o.effects.clicks, v)
+        "clicks.left" => put_color(mut o.effects.left_color, v)
+        "clicks.right" => put_color(mut o.effects.right_color, v)
+        "clicks.radius" => put_f64(mut o.effects.ripple_radius, v)
+        "clicks.ms" => put_u32(mut o.effects.ripple_ms, v)
+        "keys" => put_bool(mut o.effects.keys, v)
+        _ => false
+    }
+}

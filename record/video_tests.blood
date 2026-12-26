@@ -1,0 +1,300 @@
+namespace record
+
+// Synthetic pictures, sound and clicks go through the real compositor and writer. The system decoders
+// then read the files.
+
+@derive(Copy) priv struct Px { r: i64, g: i64, b: i64 }
+priv fn px(c: i64) -> Px { Px { r: (c >> 16) & 255, g: (c >> 8) & 255, b: c & 255 } }
+priv fn off(a: i64, b: i64) -> i64 { if a > b { a - b } else { b - a } }
+
+/// True when each channel of `got` is at most `by` from `want`.
+priv fn like(got: i64, want: i64, by: i64) -> bool {
+    if got < 0 { return false }
+    let a = px(got)
+    let b = px(want)
+    off(a.r, b.r) <= by && off(a.g, b.g) <= by && off(a.b, b.b) <= by
+}
+
+/// A picture with one color on the left half and one on the right half.
+priv fn halves(w: u64, h: u64, left: u32, right: u32) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for _y in 0..h {
+        for x in 0..w {
+            let c = if x * 2 < w { left } else { right }
+            out.push((c >> 16).to_u8())
+            out.push(((c >> 8) & 255).to_u8())
+            out.push((c & 255).to_u8())
+            out.push(255u8)
+        }
+    }
+    out
+}
+
+priv fn ok(code: i32) -> () needs { Recorder } fails { RecordError } { if code != 0 { fail native_error() } }
+
+/// Ticks from second `from` to second `to` at 30 frames each second.
+priv fn run(from: f64, to: f64) -> () needs { Rig, Recorder } fails { RecordError } {
+    let n = ((to - from) * 30.0 + 0.5).to_u64()
+    for i in 0..n { ok(Rig.tick(from + i.to_f64() / 30.0 + 0.001))? }
+}
+
+/// 0.1 second pieces of a tone.
+priv fn sound(source: i32, hz: f64, rate: f64, channels: u64, from: f64, to: f64) -> () needs { Rig, Recorder } fails { RecordError } {
+    let n = (rate / 10.0).to_u64()
+    let pieces = ((to - from) * 10.0 + 0.5).to_u64()
+    for p in 0..pieces {
+        let pcm: Vec<f32> = Vec.with_capacity(n * channels)
+        for _c in 0..channels {
+            for i in 0..n { pcm.push((0.4 * std.f64.sin(6.283185307179586 * hz * (p * n + i).to_f64() / rate)).to_f32()) }
+        }
+        ok(Rig.audio(source, pcm, channels.to_i32(), rate, from + p.to_f64() / 10.0))?
+    }
+}
+
+priv fn effects_video(path: str, codec: Codec) -> () needs { Rig, Recorder } fails { RecordError } {
+    let o = Options {
+        codec, quality: 90, target: .Area { x: 100.0, y: 50.0, w: 320.0, h: 180.0 }
+        webcam: Webcam { on: true }, effects: Effects { halo: true, clicks: true }
+    }
+    ok(Rig.open(raw_options(o), path, 640, 360))?
+    ok(Rig.frame(halves(640, 360, 0x404040, 0x404040), 640, 360))?
+    ok(Rig.cam(halves(320, 180, 0xE02020, 0x20C020), 320, 180))?
+    Rig.begin(10.0)
+    Rig.cursor(180.0, 90.0)
+    run(10.0, 11.0)?
+    Rig.click(0, 200.0, 190.0, 11.0)
+    Rig.click(1, 260.0, 140.0, 11.0)
+    run(11.0, 12.0)?
+    assert Rig.finish(12.0) == 2000.0
+}
+
+test "effects and camera are in the video" {
+    provide { std.sys.Host, Rig, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("bs-record")?
+        defer std.r#test.TempDir.close(move dir)?
+        for codec in [Codec.H264, Codec.Hevc] {
+            let mp4 = dir.join("${codec.name()}.mp4")?
+            effects_video(mp4, codec)?
+            let info = probe(mp4)?
+            assert info.w == 640 && info.h == 360 && info.audio_tracks == 0
+            assert info.duration > 1.99 && info.duration < 2.01
+            assert Rig.frames(mp4) == 60
+
+            let still = dir.join("${codec.name()}-still.png")?
+            poster(mp4, still, 0.5, 0)?
+            assert like(Rig.pixel(still, 0, 20, 340), 0x404040, 6)
+            // The halo: 35% of FFC83D on 404040, at (160, 80) with a radius of 52 pixels.
+            assert like(Rig.pixel(still, 0, 160, 80), 0x837040, 10)
+            assert like(Rig.pixel(still, 0, 190, 100), 0x837040, 10)
+            assert like(Rig.pixel(still, 0, 160, 140), 0x404040, 8)
+            // The camera: a circle at (514, 234) with a size of 86. It is mirrored.
+            assert like(Rig.pixel(still, 0, 535, 277), 0x20C020, 16)
+            assert like(Rig.pixel(still, 0, 580, 277), 0xE02020, 16)
+            assert like(Rig.pixel(still, 0, 557, 236), 0xFFFFFF, 30)
+            assert like(Rig.pixel(still, 0, 518, 238), 0x404040, 14)
+            // No click yet.
+            assert like(Rig.pixel(still, 0, 200, 280), 0x404040, 6)
+
+            let early = dir.join("${codec.name()}-early.png")?
+            let late = dir.join("${codec.name()}-late.png")?
+            let over = dir.join("${codec.name()}-over.png")?
+            poster(mp4, early, 1.1, 0)?
+            poster(mp4, late, 1.34, 0)?
+            poster(mp4, over, 1.6, 0)?
+            let left = px(Rig.pixel(early, 0, 200, 280))
+            let right = px(Rig.pixel(early, 0, 320, 180))
+            assert left.b > left.r + 25
+            assert right.r > right.b + 15 && right.r > 90
+            let faded = px(Rig.pixel(late, 0, 200, 280))
+            assert faded.b > 66 && faded.b < left.b
+            assert like(Rig.pixel(over, 0, 200, 280), 0x404040, 6)
+        }
+    }
+}
+
+test "pause leaves no gap and sound stays in step" {
+    provide { std.sys.Host, Rig, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("bs-record")?
+        defer std.r#test.TempDir.close(move dir)?
+        let mp4 = dir.join("pause.mp4")?
+        let o = Options { system_audio: true, microphone: true, target: .Area { x: 0.0, y: 0.0, w: 320.0, h: 240.0 } }
+        ok(Rig.open(raw_options(o), mp4, 320, 240))?
+        ok(Rig.frame(halves(320, 240, 0xC03030, 0xC03030), 320, 240))?
+        Rig.begin(100.0)
+        sound(0, 440.0, 48000.0, 2, 100.0, 101.0)?
+        run(100.0, 101.0)?
+        Rig.pause(1, 101.0)
+        sound(0, 2000.0, 48000.0, 2, 101.0, 103.0)?
+        run(101.0, 103.0)?
+        ok(Rig.frame(halves(320, 240, 0x3030C0, 0x3030C0), 320, 240))?
+        Rig.pause(0, 106.0)
+        sound(1, 1000.0, 44100.0, 1, 106.0, 107.0)?
+        run(106.0, 107.0)?
+        assert Rig.finish(107.0) == 2000.0
+        let info = probe(mp4)?
+        assert info.duration > 1.99 && info.duration < 2.01 && info.audio_tracks == 1
+        assert Rig.frames(mp4) == 60
+        let a = dir.join("a.png")?
+        let b = dir.join("b.png")?
+        poster(mp4, a, 0.95, 0)?
+        poster(mp4, b, 1.05, 160)?
+        assert like(Rig.pixel(a, 0, 100, 100), 0xC03030, 8)
+        assert like(Rig.pixel(b, 0, 100, 100), 0x3030C0, 8)
+        assert Rig.pixel(b, 0, 160, 10) == -1
+        for side in [0i32, 1i32] {
+            assert Rig.tone(mp4, side, 440.0, 0.1, 0.9) > 0.35
+            assert Rig.tone(mp4, side, 440.0, 1.1, 1.9) < 0.02
+            assert Rig.tone(mp4, side, 1000.0, 1.1, 1.9) > 0.35
+            assert Rig.tone(mp4, side, 1000.0, 0.1, 0.9) < 0.02
+            assert Rig.tone(mp4, side, 2000.0, 0.0, 2.0) < 0.02
+        }
+        assert Rig.open(raw_options(o), mp4, 320, 240) != 0
+    }
+}
+
+test "camera settings and shortcuts change during a video" {
+    provide { std.sys.Host, Rig, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("bs-record")?
+        defer std.r#test.TempDir.close(move dir)?
+        let mp4 = dir.join("cam.mp4")?
+        let o = Options {
+            target: .Area { x: 0.0, y: 0.0, w: 640.0, h: 360.0 }, effects: Effects { keys: true }
+            webcam: Webcam { on: true, mirror: false, border: 0.0, size: 0.4, corner: .TopLeft, shape: .Rounded }
+        }
+        ok(Rig.open(raw_options(o), mp4, 640, 360))?
+        ok(Rig.frame(halves(640, 360, 0xF0F0F0, 0xF0F0F0), 640, 360))?
+        ok(Rig.cam(halves(320, 180, 0xE02020, 0x20C020), 320, 180))?
+        Rig.begin(5.0)
+        Rig.keys("⌘S", 5.0)
+        run(5.0, 6.0)?
+        o.webcam.corner = .TopRight
+        Rig.opts(raw_options(o))
+        run(6.0, 7.0)?
+        assert Rig.finish(7.0) == 2000.0
+        let a = dir.join("a.png")?
+        let b = dir.join("b.png")?
+        poster(mp4, a, 0.5, 0)?
+        poster(mp4, b, 1.9, 0)?
+        assert like(Rig.pixel(a, 0, 60, 90), 0xE02020, 14) && like(Rig.pixel(a, 0, 180, 90), 0x20C020, 14)
+        assert like(Rig.pixel(a, 0, 600, 90), 0xF0F0F0, 6)
+        assert like(Rig.pixel(b, 0, 60, 90), 0xF0F0F0, 6) && like(Rig.pixel(b, 0, 460, 90), 0xE02020, 14)
+        // The key box is dark at the bottom center, then it goes away.
+        assert px(Rig.pixel(a, 0, 296, 290)).r < 100
+        assert like(Rig.pixel(b, 0, 296, 290), 0xF0F0F0, 6)
+    }
+}
+
+/// Waits for an event of one of two kinds. Counts the `progress` events before it.
+priv fn wait_event(good: str, bad: str, mut progress: u64) -> native.Event needs { Rig, native.Events } {
+    for _i in 0..1500 {
+        while native.next_event() is .Some(e) {
+            if e.kind == good || e.kind == bad { return e.clone() }
+            if e.kind == "gif.progress" { progress = progress + 1 }
+        }
+        Rig.pump(20)
+    }
+    native.Event { kind: "timeout", payload: "" }
+}
+
+test "gif and trim read back" {
+    provide { std.sys.Host, Rig, Recorder, native.Events } {
+        let dir = std.r#test.TempDir.with_prefix("bs-record")?
+        defer std.r#test.TempDir.close(move dir)?
+        let mp4 = dir.join("in.mp4")?
+        effects_video(mp4, .H264)?
+        let gif = dir.join("out.gif")?
+        let steps = 0u64
+        export_gif(mp4, gif, GifOptions { start: 0.5, end: 1.5, fps: 10, max_width: 320, loops: 3 })?
+        let e = wait_event("gif.done", "gif.error", mut steps)
+        assert e.kind == "gif.done"
+        assert e.payload == gif
+        assert steps == 10
+        let g: Vec<f64> = Vec.filled(6, 0.0)
+        assert Rig.gif(gif, mut g) == 0
+        assert g[0] == 10.0 && g[1] == 320.0 && g[2] == 180.0 && g[3] == 3.0
+        assert g[4] > 0.99 && g[4] < 1.01 && g[5] > 0.099 && g[5] < 0.101
+        assert like(Rig.pixel(gif, 0, 10, 170), 0x404040, 8)
+        assert like(Rig.pixel(gif, 0, 80, 40), 0x837040, 14)
+        assert like(Rig.pixel(gif, 9, 267, 138), 0x20C020, 20)
+        assert like(Rig.pixel(gif, 9, 290, 138), 0xE02020, 20)
+        let click = px(Rig.pixel(gif, 6, 100, 140))
+        assert click.b > click.r + 20
+        assert like(Rig.pixel(gif, 4, 100, 140), 0x404040, 8)
+
+        // Endless loop, a file that is there, and cancel.
+        let gif2 = dir.join("two.gif")?
+        assert (try export_gif(mp4, gif, GifOptions {})).is_err()
+        export_gif(mp4, gif2, GifOptions { fps: 50, max_width: 640 })?
+        cancel_export()?
+        let c = wait_event("gif.done", "gif.error", mut steps)
+        assert c.kind == "gif.error" && c.payload == "cancelled"
+        assert !std.sys.Fs.exists(gif2)?
+        export_gif(mp4, gif2, GifOptions { fps: 5, max_width: 100 })?
+        assert wait_event("gif.done", "gif.error", mut steps).kind == "gif.done"
+        assert Rig.gif(gif2, mut g) == 0
+        assert g[0] == 10.0 && g[1] == 100.0 && g[3] == 0.0
+
+        for part in [(0.0f64, 0.9f64), (0.7f64, 1.9f64)] {
+            let cut = dir.join("cut-${part.0}.mp4")?
+            trim(mp4, cut, part.0, part.1)?
+            let t = wait_event("trim.done", "trim.error", mut steps)
+            assert t.kind == "trim.done"
+            assert t.payload.starts_with(cut)
+            let info = probe(cut)?
+            assert info.w == 640 && info.h == 360
+            let want = part.1 - part.0
+            assert info.duration > want - 0.05 && info.duration < want + 0.05
+            // The click is at 1.0 in the source.
+            if part.0 > 0.5 {
+                let png = dir.join("cut.png")?
+                poster(cut, png, 0.4, 0)?
+                let p = px(Rig.pixel(png, 0, 200, 280))
+                assert p.b > p.r + 25
+                poster(cut, png, 0.2, 0)?
+                assert like(Rig.pixel(png, 0, 200, 280), 0x404040, 8)
+            }
+        }
+    }
+}
+
+test "bad files give errors" {
+    provide { std.sys.Host, Rig, Recorder } {
+        let dir = std.r#test.TempDir.with_prefix("bs-record")?
+        defer std.r#test.TempDir.close(move dir)?
+        let bad = dir.join("bad.mp4")?
+        std.sys.write_text(bad, "not a video")?
+        assert (try probe(bad)).is_err()
+        assert (try export_gif(bad, dir.join("x.gif")?, GifOptions {})).is_err()
+        assert (try trim(bad, dir.join("x.mp4")?, 0.0, 1.0)).is_err()
+        assert (try poster(bad, dir.join("x.png")?, 0.0, 0)).is_err()
+        assert (try cancel_export()).is_err()
+        assert (try stop()).is_err()
+        assert (try pause(true)).is_err()
+        assert state() == .Idle && elapsed_ms() == 0
+    }
+}
+
+test "camera panel and controls draw" {
+    provide { Rig, Recorder } {
+        let o = Options { target: .Area { x: 100.0, y: 60.0, w: 600.0, h: 400.0 }, webcam: Webcam { on: true, size: 0.25 } }
+        let out: Vec<f64> = Vec.filled(6, 0.0)
+        // The panel is where the video has the camera. A drag to the top left goes to that corner.
+        assert Rig.preview(raw_options(o), halves(320, 180, 0xE02020, 0x20C020), 320, 180, 20, 50, -400.0, -200.0, mut out) == 0
+        assert out[0] == 580.0 && out[1] == 340.0 && out[2] == 100.0 && out[3] == 100.0
+        assert like(out[4].to_i64(), 0x20C020, 12)
+        assert out[5] == 0.0
+        let text: Vec<u8> = Vec.filled(32, 0u8)
+        let dots: Vec<f64> = Vec.filled(2, 0.0)
+        let n = Rig.controls(3723000, mut text, mut dots)
+        assert std.text.from_utf8_lossy(text.view_of()[0..n.to_u64()]) == "1:02:03"
+        let live = px(dots[0].to_i64())
+        let held = px(dots[1].to_i64())
+        assert live.r > 200 && live.g < 90 && held.g > 150
+        let _ = Rig.controls(65000, mut text, mut dots)
+        assert std.text.from_utf8_lossy(text.view_of()[0..4]) == "1:05"
+        let _ = access(.Camera)
+        let _ = access(.Microphone)
+        let _ = cameras()
+        let _ = microphones()
+    }
+}

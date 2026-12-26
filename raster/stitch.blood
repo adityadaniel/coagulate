@@ -1,0 +1,358 @@
+namespace raster
+
+/// The number of columns that the row signatures have.
+priv const BINS: u64 = 48
+/// How much two brightness values can differ and still be the same.
+priv const NEAR: i32 = 10
+/// A brightness step of this size is a detail, not flat background.
+priv const DETAIL: i32 = 16
+/// The same two limits for bin averages, which are times 16.
+priv const CLOSE: i32 = 56
+priv const STEP: i32 = 72
+
+/// What the matcher keeps from a frame: brightness for each pixel, and averages for each bin and row
+/// (times 16). The right edge is left out, because a scroll bar moves there.
+priv struct Look { pub w: u64, pub h: u64, pub used: u64, pub light: Vec<u8>, pub bins: Vec<i32> }
+
+priv fn look(img: Image) -> Look {
+    let bar = if img.w >= 400 { std.num.clamp(img.w * 3 / 100, 16u64, 44u64) } else { img.w / 12 }
+    let used = img.w - bar
+    let light = Vec.zeroed_u8(img.w * img.h)
+    let src = img.rgba.view_of()
+    let d = light.view_of_mut()
+    for i in 0..d.len() {
+        let k = i * 4
+        d[i] = ((src[k].to_u32() * 77 + src[k + 1].to_u32() * 150 + src[k + 2].to_u32() * 29) >> 8).to_u8()
+    }
+    let bins: Vec<i32> = Vec.filled(img.h * BINS, 0i32)
+    for y in 0..img.h {
+        for b in 0..BINS {
+            let from = y * img.w + b * used / BINS
+            let to = y * img.w + (b + 1) * used / BINS
+            if to > from { bins[y * BINS + b] = (total(light.view_of()[from..to]) * 16 / (to - from).to_u32()).to_i32() }
+        }
+    }
+    Look { w: img.w, h: img.h, used, light, bins }
+}
+
+priv fn total(d: [u8]) -> u32 {
+    let sum: u32 = 0
+    for v in d { sum = sum + v.to_u32() }
+    sum
+}
+
+priv fn gap(a: i32, b: i32) -> i32 { if a > b { a - b } else { b - a } }
+
+/// True when bin `b` of row `y` has a clear change from the row above.
+priv fn detail(l: Look, y: u64, b: u64) -> bool {
+    y > 0 && gap(l.bins[y * BINS + b], l.bins[(y - 1) * BINS + b]) > STEP
+}
+
+priv fn row_detail(l: Look, y: u64) -> bool {
+    for b in 0..BINS { if detail(l, y, b) { return true } }
+    false
+}
+
+priv fn row_same(a: Look, b: Look, y: u64) -> bool {
+    let p = a.light.view_of()[y * a.w..y * a.w + a.used]
+    let q = b.light.view_of()[y * b.w..y * b.w + b.used]
+    let off: u64 = 0
+    for i in 0..p.len() { if gap(p[i].to_i32(), q[i].to_i32()) > NEAR { off = off + 1 } }
+    off * 200 <= p.len()
+}
+
+/// Rows at the top and bottom that did not move. Flat rows next to them do not count, because flat
+/// page background looks the same after a scroll. The third number is the first row that moved: flat
+/// rows above it can be the lower part of the header, so they are no evidence.
+priv fn fixed_parts(a: Look, b: Look) -> (u64, u64, u64) {
+    let top: u64 = 0
+    let y: u64 = 0
+    while y < a.h && row_same(a, b, y) {
+        if row_detail(a, y) { top = y + 1 }
+        y = y + 1
+    }
+    if y == a.h { return (a.h, 0, a.h) }
+    let low: u64 = 0
+    let n: u64 = 0
+    while n < a.h - y && row_same(a, b, a.h - 1 - n) {
+        // Detail compares with the row above, so the row above the change is still page content.
+        if row_detail(a, a.h - 1 - n) { low = n + 1 }
+        n = n + 1
+    }
+    (top, low, y)
+}
+
+@derive(Copy, Eq, Show)
+pub enum Shift {
+    /// The content moved up by this number of rows.
+    Moved { rows: u64 }
+    /// The content did not move: the end of the page.
+    Still
+    /// The two frames have no common part.
+    Lost
+}
+
+@derive(Copy) priv struct Candidate { pub d: u64, pub score: f64 }
+
+/// Finds how far the content moved between two frames of the same size.
+pub fn find_shift(before: Image, after: Image) -> Shift {
+    if before.w != after.w || before.h != after.h || before.w < 8 || before.h < 8 { return .Lost }
+    shift_of(look(before), look(after), .None).0
+}
+
+/// The shift, then the fixed top rows and fixed bottom rows. `hint` settles pages that repeat.
+priv fn shift_of(a: Look, b: Look, hint: Option<u64>) -> (Shift, u64, u64) {
+    let fixed = fixed_parts(a, b)
+    let top = fixed.0
+    let end = a.h - fixed.1
+    if top >= end { return (.Still, 0, 0) }
+    // Only columns that changed tell about the move. This leaves out a fixed side bar.
+    let live: Vec<u64> = []
+    for c in 0..BINS {
+        let off: u64 = 0
+        for y in top..end { if gap(a.bins[y * BINS + c], b.bins[y * BINS + c]) > CLOSE { off = off + 1 } }
+        if off >= 2 { live.push(c) }
+    }
+    if live.is_empty() {
+        // A change so small that no bin shows it: a caret or a pointer.
+        return (.Still, top, fixed.1)
+    }
+    let rows = [y for y in fixed.2 + 1..end if row_detail(b, y)]
+    if rows.is_empty() { return (.Lost, top, fixed.1) }
+    let least = std.num.max((end - top) / 12, 12)
+    if end - top <= least { return (.Lost, top, fixed.1) }
+    let best: Vec<Candidate> = []
+    let last = end - top - least
+    let n: u64 = 0
+    for d in 0..last + 1 {
+        n = 0
+        while n < rows.len() && rows[rows.len() - 1 - n] >= end - d { n = n + 1 }
+        let usable = rows.len() - n
+        while rows.len() > usable { let _ = rows.try_pop() }
+        if usable == 0 { break }
+        let score = rough_score(a, b, rows.view_of(), live.view_of(), d)
+        if score > 0.0 { keep_best(mut best, Candidate { d, score }) }
+    }
+    // The same page place can win by chance in averages, so check the best ones with all pixels.
+    let win: Option<u64> = .None
+    let win_score = 0.0
+    let sure: Vec<Candidate> = []
+    for c in best {
+        let r = exact_score(a, b, fixed.2, end, live.view_of(), c.d)
+        // A small common part can agree by chance, so it must agree almost fully. One line on both
+        // pages is not enough: ask for several rows with detail.
+        let part = (end - top - c.d).to_f64() / (end - top).to_f64()
+        let need = std.f64.clamp(1.1 - part, 0.72, 0.9)
+        if r.1 < need || r.2 < 6.0 { continue }
+        if r.1 >= 0.97 { sure.push(Candidate { d: c.d, score: r.0 }) }
+        if win.is_none() || r.0 > win_score {
+            win = .Some(c.d)
+            win_score = r.0
+        }
+    }
+    let .Some(d) = win else { return (.Lost, top, fixed.1) }
+    if hint is .Some(want) {
+        let far = std.u64.MAX
+        for c in sure {
+            let away = if c.d > want { c.d - want } else { want - c.d }
+            if away < far && sure.len() > 1 {
+                far = away
+                d = c.d
+            }
+        }
+    }
+    if d == 0 { (.Still, top, fixed.1) } else { (.Moved { rows: d }, top, fixed.1) }
+}
+
+/// Keeps the 14 candidates with the highest score.
+priv fn keep_best(mut best: Vec<Candidate>, c: Candidate) {
+    if best.len() < 14 {
+        best.push(c)
+        return
+    }
+    let low: u64 = 0
+    for i in 1..best.len() { if best[i].score < best[low].score { low = i } }
+    if best[low].score < c.score { best[low] = c }
+}
+
+/// Evidence from the row signatures: details that agree, minus details that do not.
+priv fn rough_score(a: Look, b: Look, rows: [u64], live: [u64], d: u64) -> f64 {
+    let step = std.num.max(rows.len() / 90, 1)
+    let ab = a.bins.view_of()
+    let bb = b.bins.view_of()
+    let good: u64 = 0
+    let bad: u64 = 0
+    let i: u64 = 0
+    while i < rows.len() {
+        let y = rows[i]
+        for c in live {
+            let q = bb[y * BINS + c]
+            if gap(q, bb[(y - 1) * BINS + c]) > STEP {
+                if gap(ab[(y + d) * BINS + c], q) <= CLOSE { good = good + 1 } else { bad = bad + 1 }
+            }
+        }
+        i = i + step
+    }
+    (good.to_f64() - bad.to_f64() * 1.2) * step.to_f64()
+}
+
+/// Checks every pixel of the common rows. Gives the evidence, the part of the detail pixels that
+/// agree, and the number of rows with detail.
+priv fn exact_score(a: Look, b: Look, from_row: u64, end: u64, live: [u64], d: u64) -> (f64, f64, f64) {
+    let good: u64 = 0
+    let bad: u64 = 0
+    let ad = a.light.view_of()
+    let bd = b.light.view_of()
+    // About 400 rows are enough, and keep this fast.
+    if from_row + d >= end { return (0.0, 0.0, 0.0) }
+    let step = std.num.max((end - d - from_row) / 400, 1)
+    let y = from_row + 1
+    let busy: u64 = 0
+    while y < end - d {
+        let before = good + bad
+        for c in live {
+            let from = c * b.used / BINS
+            let n = (c + 1) * b.used / BINS - from
+            let p = ad[(y + d) * a.w + from..(y + d) * a.w + from + n]
+            let p0 = ad[(y + d - 1) * a.w + from..(y + d - 1) * a.w + from + n]
+            let q = bd[y * b.w + from..y * b.w + from + n]
+            let q0 = bd[(y - 1) * b.w + from..(y - 1) * b.w + from + n]
+            for x in 0..n {
+                let pv = p[x].to_i32()
+                let qv = q[x].to_i32()
+                if gap(qv, q0[x].to_i32()) > DETAIL || gap(pv, p0[x].to_i32()) > DETAIL {
+                    if gap(pv, qv) <= NEAR { good = good + 1 } else { bad = bad + 1 }
+                }
+            }
+        }
+        if good + bad > before { busy = busy + 1 }
+        y = y + step
+    }
+    if good + bad == 0 { return (0.0, 0.0, 0.0) }
+    ((good.to_f64() - bad.to_f64()) * step.to_f64(), good.to_f64() / (good + bad).to_f64(), busy.to_f64())
+}
+
+@derive(Copy, Eq, Show)
+pub enum StitchStep {
+    /// The first frame.
+    First
+    /// The frame added this number of new rows.
+    Added { rows: u64 }
+    /// Nothing moved. Two or three of these in sequence mean the end of the page.
+    Still
+}
+
+/// Joins scroll frames as they arrive. A frame that fails changes nothing, so `finish` still gives
+/// the picture up to that point.
+pub struct Stitcher {
+    priv w: u64 = 0
+    priv h: u64 = 0
+    priv dpi: f64 = 72.0
+    priv frames: u64 = 0
+    priv out: Vec<u8> = []
+    priv last: Option<Look> = .None
+    priv step: Option<u64> = .None
+}
+
+pub fn Stitcher.new() -> Stitcher { Stitcher {} }
+
+/// The number of rows in the joined picture.
+pub fn Stitcher.rows(s: Stitcher) -> u64 { if s.w == 0 { 0 } else { s.out.len() / (s.w * 4) } }
+
+pub fn Stitcher.push(mut s: Stitcher, frame: Image) -> StitchStep fails { Error } {
+    let index = s.frames
+    if frame.w < 8 || frame.h < 8 || frame.rgba.len() != frame.w * frame.h * 4 { fail .BadSize }
+    let .Some(before) = s.last else {
+        s.w = frame.w
+        s.h = frame.h
+        s.dpi = frame.dpi
+        s.out = frame.rgba.clone()
+        s.last = .Some(look(frame))
+        s.frames = 1
+        return .First
+    }
+    if frame.w != s.w || frame.h != s.h { fail .FrameSize { frame: index } }
+    let now = look(frame)
+    let found = shift_of(before, now, s.step)
+    let d = match found.0 {
+        .Lost => { fail .NoOverlap { frame: index } }
+        .Still => {
+            s.frames = index + 1
+            return .Still
+        }
+        .Moved { rows } => rows
+    }
+    let row = s.w * 4
+    let total = s.out.len() / row
+    if (total + d) * s.w > MAX_PIXELS { fail .BadSize }
+    // Row `y` of this frame is row `base + y` of the page.
+    let base = total - s.h + d
+    let top = found.1
+    let end = s.h - found.2 - d
+    let seam = quiet_row(before, now, top, end, d)
+    // From the seam down, the new frame wins. This replaces the old footer, and never copies the
+    // header of the new frame, because the seam is in the middle of the common part.
+    let band = std.num.min(seam - top, 16)
+    let src = frame.rgba.view_of()
+    for k in 0..band {
+        let y = seam - band + k
+        let t = (k + 1).to_u32()
+        let all = (band + 1).to_u32()
+        let to = (base + y) * row
+        for i in 0..row {
+            let old = s.out[to + i]
+            let new = src[y * row + i]
+            if old != new { s.out[to + i] = ((old.to_u32() * (all - t) + new.to_u32() * t + all / 2) / all).to_u8() }
+        }
+    }
+    s.out.truncate((base + seam) * row)
+    s.out.push_bytes(src[seam * row..s.h * row])
+    s.last = .Some(now)
+    s.step = .Some(d)
+    s.frames = index + 1
+    .Added { rows: d }
+}
+
+/// The row of the new frame, near the middle of the common part, where both frames agree best.
+priv fn quiet_row(a: Look, b: Look, top: u64, end: u64, d: u64) -> u64 {
+    let mid = (top + end) / 2
+    let reach = (end - top) / 4
+    let best = mid
+    let best_cost = std.u64.MAX
+    for y in mid - reach..mid + reach + 1 {
+        if y >= end { break }
+        let cost: u64 = 0
+        for c in 0..BINS { cost = cost + gap(a.bins[(y + d) * BINS + c], b.bins[y * BINS + c]).to_u64() }
+        let away = if y > mid { y - mid } else { mid - y }
+        if cost * 64 + away < best_cost {
+            best_cost = cost * 64 + away
+            best = y
+        }
+    }
+    best
+}
+
+/// The joined picture.
+pub fn Stitcher.finish(move s: Stitcher) -> Image fails { Error } {
+    if s.frames == 0 { fail .BadSize }
+    let h = s.out.len() / (s.w * 4)
+    let Stitcher { w, dpi, out, .. } = move s
+    Image { w, h, rgba: out, dpi }
+}
+
+/// Joins scroll frames, first to last, into one tall picture. A fixed header stays only at the top and
+/// a fixed footer only at the bottom.
+pub fn stitch_vertical(frames: [Image]) -> Image fails { Error } {
+    let s = Stitcher.new()
+    for f in frames { let _ = s.push(f)? }
+    Stitcher.finish(move s)?
+}
+
+/// The same for picture files. Only one frame is in memory at a time.
+pub fn stitch_files(paths: [str], out: str) -> ImageSize needs { Native } fails { Error } {
+    let s = Stitcher.new()
+    for p in paths { let _ = s.push(load(p)?)? }
+    let img = Stitcher.finish(move s)?
+    save_png(img, out)?
+    ImageSize { w: img.w, h: img.h, dpi: img.dpi }
+}

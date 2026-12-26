@@ -1,0 +1,17 @@
+Package {
+    name: "app"
+    version: "0.1.0"
+    entry: "app.main"
+    deps: [
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.app", source: .Blood, allow_ffi: true }
+        Dep { name: "native", allow_ffi: true }
+        Dep { name: "shell", allow_ffi: true }
+        Dep { name: "annotate" }
+        Dep { name: "raster", allow_ffi: true }
+        Dep { name: "capture", allow_ffi: true }
+        Dep { name: "record", allow_ffi: true }
+        Dep { name: "share", allow_ffi: true }
+        Dep { name: "editor", allow_ffi: true }
+    ]
+}

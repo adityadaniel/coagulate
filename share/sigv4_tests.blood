@@ -1,0 +1,52 @@
+namespace share
+
+// The examples of the Amazon S3 API Reference, "Signature Calculations for the Authorization Header".
+priv const EMPTY_HASH: str = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+
+priv fn example_keys() -> AwsKeys {
+    AwsKeys {
+        access_key: "AKIAIOSFODNN7EXAMPLE"
+        secret_key: std.Redacted.new("wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY")
+        session_token: std.Redacted.new("")
+    }
+}
+
+priv fn example(method: str, path: str, move query: Vec<(str, str)>, move extra: Vec<(str, str)>, hash: str) -> str {
+    let headers: Vec<(str, str)> = [
+        ("host", "examplebucket.s3.amazonaws.com"),
+        ("x-amz-content-sha256", hash.clone()),
+        ("x-amz-date", "20130524T000000Z"),
+    ]
+    for h in move extra { headers.push(move h) }
+    let r = SigRequest {
+        method: method.clone(), path: path.clone(), query: move query, headers: move headers
+        payload_hash: hash.clone(), date: "20130524T000000Z", region_name: "us-east-1"
+    }
+    authorization(r, example_keys())
+}
+
+test "sigv4 matches the published S3 examples" {
+    let get = example("GET", "/test.txt", [], [("range", "bytes=0-9")], EMPTY_HASH)
+    assert get == "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request,SignedHeaders=host;range;x-amz-content-sha256;x-amz-date,Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
+
+    let body_hash = std.enc.hex_32(std.crypto.sha256("Welcome to Amazon S3."))
+    let put = example("PUT", "/test$$file.text", [],
+        [("date", "Fri, 24 May 2013 00:00:00 GMT"), ("x-amz-storage-class", "REDUCED_REDUNDANCY")], body_hash)
+    assert put.ends_with("Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd")
+
+    let life = example("GET", "/", [("lifecycle", "")], [], EMPTY_HASH)
+    assert life.ends_with("Signature=fea454ca298b7da1c68078a5d1bdbfbbe0d65c699e0f91ac7a200a0136783543")
+
+    let list = example("GET", "/", [("prefix", "J"), ("max-keys", "2")], [], EMPTY_HASH)
+    assert list.ends_with("Signature=34b48302e7b5fa45bde8084f4b7868a86f0a534bc59db6670ed5711ef69dc6f7")
+}
+
+test "signing key matches the published IAM example" {
+    let key = signing_key(std.Redacted.new("wJalrXUtnFEMI/K7MDENG+bPxRfiCYEXAMPLEKEY"), "20150830", "us-east-1", "iam")
+    assert std.enc.hex_32(key) == "c4afb1cc5771d871763a393e44b703571b55cc28424d1a5e86da6ed3c154a4b9"
+}
+
+test "uri encoding" {
+    assert uri_encode("a b/c+d~é", true) == "a%20b/c%2Bd~%C3%A9"
+    assert uri_encode("a/b", false) == "a%2Fb"
+}

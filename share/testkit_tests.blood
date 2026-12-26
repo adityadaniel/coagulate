@@ -1,0 +1,40 @@
+namespace share
+
+/// The helpers in `csrc/bs_share_testkit.m`.
+priv extern service Kit {
+    fn draw(path: [u8], w: i32, h: i32, spec: [u8]) -> i32 = "bs_share_test_draw";
+    fn qr(path: [u8], text: [u8]) -> i32 = "bs_share_test_qr";
+    fn pump(ms: i32) -> i32 = "bs_share_test_pump";
+    fn board(name: [u8], mut out: [u8]) -> i64 = "bs_share_test_board";
+    fn click(id: i32, action: [u8]) -> i32 = "bs_share_test_click";
+    fn event(id: i32, what: i32, x: f64, y: f64, dx: f64, dy: f64) -> i32 = "bs_share_test_event";
+    fn snapshot(id: i32, path: [u8]) -> i32 = "bs_share_test_snapshot";
+    fn ocr_limit(ms: i32) -> i32 = "bs_share_ocr_limit";
+    fn ocr_was_fast() -> i32 = "bs_share_ocr_was_fast";
+    fn window(id: i32, mut out: [u8]) -> i64 = "bs_share_test_window";
+}
+
+priv fn board_state(name: str) -> str needs { Kit } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Kit.board(name, mut buf)
+    text_of(buf, n)
+}
+
+priv fn window_state(id: i32) -> str needs { Kit } {
+    let buf: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Kit.window(id, mut buf)
+    text_of(buf, n)
+}
+
+// The next event of one of these kinds; other events are dropped. Empty after 20 seconds.
+priv fn wait_for(kinds: str) -> native.Event needs { Kit, native.Events } {
+    for _ in 0..1000 {
+        while native.next_event() is .Some(e) {
+            for k in kinds.split(" ") { if e.kind == k { return e.clone() } }
+        }
+        let _ = Kit.pump(20)
+    }
+    native.Event { kind: "", payload: "" }
+}
+
+priv fn drain() needs { native.Events } { while native.next_event().is_some() {} }

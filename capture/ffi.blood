@@ -1,0 +1,47 @@
+namespace capture
+
+/// The options record of the C side (`BSOptions` in `csrc/bs_capture.h`).
+@repr(C)
+pub struct NativeOptions {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+    pub mode: i32
+    pub target: u32
+    pub delay: i32
+    pub cursor: i32
+    pub shadow: i32
+    pub loupe: i32
+    pub crosshair: i32
+    pub snap: i32
+    pub adjust: i32
+    pub hide_app: i32
+    pub auto_scroll: i32
+    pub max_frames: i32
+}
+
+/// Capture functions in `csrc/`. Use the functions in `api.blood`, not this service.
+pub extern service Screen {
+    fn start(o: NativeOptions, label: [u8], path: [u8]) -> i32 = "bs_capture_start";
+    fn scroll_rect(o: NativeOptions, path: [u8]) -> i32 = "bs_capture_scroll_rect";
+    fn stop(keep: i32) -> i32 = "bs_capture_stop";
+    fn active() -> i32 = "bs_capture_active";
+    fn can_scroll() -> i32 = "bs_capture_can_scroll";
+    fn request_scroll() -> i32 = "bs_capture_request_scroll";
+    fn windows(mut buf: [u8]) -> i64 = "bs_capture_windows";
+    fn displays(mut buf: [u8]) -> i64 = "bs_capture_displays";
+}
+
+/// Pure selection geometry in `csrc/bs_capture_geom.c`. Rectangles are `[x, y, w, h]`.
+pub extern service Geometry {
+    fn drag(ax: f64, ay: f64, px: f64, py: f64, square: i32, center: i32, bw: f64, bh: f64, mut out: [f64]) -> i32 = "bs_capture_geom_drag";
+    fn shift(mut rect: [f64], dx: f64, dy: f64, bw: f64, bh: f64) -> i32 = "bs_capture_geom_move";
+    fn resize(mut rect: [f64], handle: i32, px: f64, py: f64, square: i32, bw: f64, bh: f64) -> i32 = "bs_capture_geom_resize";
+    fn hit(rect: [f64], px: f64, py: f64, tol: f64) -> i32 = "bs_capture_geom_hit";
+    fn snap(rects: [f64], px: f64, py: f64) -> i64 = "bs_capture_geom_snap";
+    fn pixels(rect: [f64], scale: f64, iw: i64, ih: i64, mut out: [i64]) -> i32 = "bs_capture_geom_pixels";
+    fn label(w: i64, h: i64, mut buf: [u8]) -> i64 = "bs_capture_geom_label";
+    fn place(area: [f64], w: f64, h: f64, bw: f64, bh: f64, gap: f64, mut out: [f64]) -> i32 = "bs_capture_geom_place";
+    fn changed(a: [u8], b: [u8], w: i64, h: i64, skip_right: i64) -> i64 = "bs_capture_geom_changed";
+}

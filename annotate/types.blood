@@ -1,0 +1,139 @@
+namespace annotate
+
+/// A point in image pixels, from the top-left corner.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Point { pub x: f64, pub y: f64 }
+
+/// A rectangle in image pixels. A normal rectangle has no negative size.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Rect { pub x: f64, pub y: f64, pub w: f64, pub h: f64 }
+
+/// The editor tools. `Select` and `Crop` do not make a layer.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Tool {
+    Select, Arrow, Line, Rect, RoundRect, Ellipse, Pen, Text, Blur, Pixelate,
+    Highlight, Magnifier, Step, Emoji, Crop
+}
+
+/// The look of one layer.
+///
+/// `color` is 0xRRGGBB. `width` is the stroke width; for blur and pixelate it sets the strength.
+/// `font_size` also sets the size of a step badge. `fill` makes a box or an ellipse solid.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Style {
+    pub color: u32
+    pub width: f64
+    pub opacity: f64
+    pub font_size: f64
+    pub text_bg: bool
+    pub fill: bool = false
+}
+
+/// The style of a new document.
+pub fn Style.default() -> Style {
+    Style { color: 0xE5484D, width: 4.0, opacity: 1.0, font_size: 24.0, text_bg: false, fill: false }
+}
+
+/// One change to a style. Values out of range go to the nearest limit.
+@derive(Copy, Eq, Show)
+pub enum StyleChange {
+    Color { rgb: u32 }
+    Width { px: f64 }
+    Opacity { value: f64 }
+    FontSize { px: f64 }
+    TextBg { on: bool }
+    Fill { on: bool }
+}
+
+/// The geometry of a layer.
+@derive(Eq, Show, std.Json)
+pub enum Shape {
+    Arrow { a: Point, b: Point }
+    Line { a: Point, b: Point }
+    Rect { rect: Rect }
+    RoundRect { rect: Rect, radius: f64 }
+    Ellipse { rect: Rect }
+    Pen { points: Vec<Point> }
+    /// `rect` is the full text box, padding included. Set the exact size with `set_text_size`.
+    Text { rect: Rect, text: str }
+    Blur { rect: Rect }
+    Pixelate { rect: Rect }
+    Highlight { rect: Rect }
+    /// The lens shows the source circle, `zoom` times larger.
+    Magnifier { source: Point, radius: f64, lens: Point, zoom: f64 }
+    /// The number comes from `Document.step_number`.
+    Step { center: Point }
+    Emoji { rect: Rect, text: str }
+}
+
+/// One annotation. The id does not change and is not used again.
+@derive(Eq, Show, std.Json)
+pub struct Layer { pub id: u64, pub shape: Shape, pub style: Style, pub hidden: bool }
+
+/// Modifier keys in a pointer gesture.
+///
+/// `shift`: square boxes, 45-degree lines, straight pen, one-axis move, add to the selection.
+/// `alt`: draw a box from its center; the highlighter does not snap.
+@derive(Copy, Eq, Show)
+pub struct Mods { pub shift: bool = false, pub alt: bool = false }
+
+/// No modifier keys.
+pub fn Mods.none() -> Mods { Mods { shift: false, alt: false } }
+
+/// A point that the user can drag to change a layer or the crop.
+///
+/// `Start` and `End` are the ends of a line. For a magnifier, `Start` moves the source, `End` moves
+/// the lens and `Radius` changes the source radius.
+@derive(Copy, Eq, Show)
+pub enum Handle { NW, N, NE, E, SE, S, SW, W, Start, End, Radius }
+
+@derive(Copy, Eq, Show)
+pub struct HandlePoint { pub handle: Handle, pub at: Point }
+
+/// Selection marks for the screen. An export must not contain them.
+@derive(Eq, Show)
+pub struct Overlay {
+    /// The bounds of each selected layer.
+    pub outlines: Vec<Rect>
+    /// The handles, when exactly one visible layer is selected.
+    pub handles: Vec<HandlePoint>
+    /// The selection box that the user drags now.
+    pub marquee: Option<Rect>
+}
+
+/// Flat drawing commands, in paint order, in image pixels. Colors are 0xRRGGBB and opacity is 0 to 1.
+///
+/// Each operation paints once with its opacity: parts of one operation that overlap do not get darker.
+/// `Blur`, `Pixelate`, `Highlight` and `Magnifier` read the picture as it is after all earlier operations.
+@derive(Eq, Show)
+pub enum DrawOp {
+    /// An open line with round caps and round joins. One point makes a dot.
+    StrokePath { points: Vec<Point>, width: f64, color: u32, opacity: f64 }
+    /// A closed polygon, non-zero winding.
+    FillPath { points: Vec<Point>, color: u32, opacity: f64 }
+    /// The full outline of an arrow, 7 points: tail left, neck left, barb left, tip, barb right,
+    /// neck right, tail right. Fill it as one polygon, or as quad 0-1-5-6 and triangle 2-3-4.
+    Arrow { outline: Vec<Point>, color: u32, opacity: f64 }
+    /// The stroke is centered on the edge. `radius` 0 gives square corners.
+    StrokeRect { rect: Rect, radius: f64, width: f64, color: u32, opacity: f64 }
+    FillRect { rect: Rect, radius: f64, color: u32, opacity: f64 }
+    /// The stroke is centered on the edge.
+    StrokeEllipse { rect: Rect, width: f64, color: u32, opacity: f64 }
+    FillEllipse { rect: Rect, color: u32, opacity: f64 }
+    /// `at` is the top-left of the first line. Lines are split at `\n`, `line_height` apart.
+    /// When `background` is set, first fill `rect` with it (corner radius `radius`).
+    Text { rect: Rect, at: Point, text: str, font_size: f64, line_height: f64, color: u32, background: Option<u32>, radius: f64, opacity: f64 }
+    /// Gaussian blur; `radius` is the standard deviation.
+    Blur { rect: Rect, radius: f64, opacity: f64 }
+    /// Square cells of `block` pixels that start at the top-left of `rect`.
+    Pixelate { rect: Rect, block: f64, opacity: f64 }
+    /// Multiply blend: out = under * mix(white, color, opacity).
+    Highlight { rect: Rect, color: u32, opacity: f64 }
+    /// Copies the circle at `source` into the circle at `lens` (`lens_radius` = `source_radius` * `zoom`),
+    /// then strokes both circles.
+    Magnifier { source: Point, source_radius: f64, lens: Point, lens_radius: f64, zoom: f64, width: f64, color: u32, opacity: f64 }
+    /// A filled circle with `text` (the number) in its center.
+    Step { center: Point, radius: f64, text: str, font_size: f64, color: u32, text_color: u32, opacity: f64 }
+    /// One emoji that fills `rect`.
+    Emoji { rect: Rect, text: str, opacity: f64 }
+}

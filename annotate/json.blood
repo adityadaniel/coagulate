@@ -1,0 +1,73 @@
+namespace annotate
+
+/// The version that `to_json` writes.
+pub const FORMAT_VERSION: u64 = 1
+
+/// Why `from_json` refused a text.
+@derive(Eq, Show)
+pub enum LoadError {
+    /// Not JSON, or a field is missing or has the wrong type.
+    Malformed { message: str }
+    /// A newer or unknown version of the format.
+    Version { found: u64 }
+    /// The JSON is good, but a value makes no sense.
+    Invalid { what: str }
+}
+
+@derive(Copy, std.Json)
+priv struct Header { version: u64 }
+
+@derive(std.Json)
+priv struct Saved {
+    version: u64
+    w: f64
+    h: f64
+    style: Style
+    highlight_color: u32
+    emoji: str
+    next_id: u64
+    step_start: u64
+    hide_all: bool
+    crop: Option<Rect>
+    layers: Vec<Layer>
+}
+
+/// The document as JSON. Undo steps, the selection and the detected rectangles are not saved.
+/// An open gesture is saved as it looks now.
+pub fn Document.to_json(d: Document) -> str {
+    std.json.encode(Saved {
+        version: FORMAT_VERSION, w: d.w, h: d.h, style: d.style, highlight_color: d.highlight_color
+        emoji: d.emoji.clone(), next_id: d.next_id, step_start: d.now.step_start, hide_all: d.now.hide_all
+        crop: d.now.crop, layers: d.now.layers.clone()
+    })
+}
+
+/// Reads the text of `to_json`. The new document has no undo steps and no selection.
+pub fn Document.from_json(text: str) -> Document fails { LoadError } {
+    let head = try { std.json.decode<Header>(text)? } catch { std.json.Bad { .. } => fail LoadError.Malformed { message: "no version field" } }
+    if head.version != FORMAT_VERSION { fail .Version { found: head.version } }
+    let s = match try std.json.decode<Saved>(text) {
+        .Ok(v) => v,
+        .Err(e) => fail LoadError.Malformed { message: e.format() },
+    }
+    if !(s.w.is_finite() && s.h.is_finite() && s.w > 0.0 && s.h > 0.0) { fail .Invalid { what: "image size" } }
+    if !style_ok(s.style) || s.highlight_color > 0xFFFFFF || s.emoji.is_empty() { fail .Invalid { what: "default style" } }
+    if s.step_start > 1_000_000 { fail .Invalid { what: "step start" } }
+    let ids: Set<u64> = Set.new()
+    for l in s.layers {
+        if l.id == 0 || l.id >= s.next_id || !ids.insert(l.id) { fail .Invalid { what: "id of layer ${l.id}" } }
+        if !style_ok(l.style) { fail .Invalid { what: "style of layer ${l.id}" } }
+        if !shape_finite(l.shape) { fail .Invalid { what: "shape of layer ${l.id}" } }
+    }
+    let d = Document.new(s.w, s.h)
+    if s.crop is .Some(r) {
+        if clean_crop(d, r) != Option.Some(r) { fail .Invalid { what: "crop" } }
+    }
+    let Saved { style, highlight_color, emoji, next_id, step_start, hide_all, crop, layers, .. } = move s
+    d.style = style
+    d.highlight_color = highlight_color
+    d.emoji = move emoji
+    d.next_id = next_id
+    d.now = Content { layers, crop, hide_all, step_start }
+    d
+}

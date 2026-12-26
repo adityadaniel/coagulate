@@ -1,0 +1,260 @@
+namespace app
+
+pub bundle Sharing = { share.Native }
+
+fn shared_dir(c: Core) -> str { std.path.join(c.dir, "shared") }
+
+fn told(r: Result<(), share.ShareError>, good: str, mut s: State) needs { shell.Mac } {
+    match r { .Ok(_) => if !good.is_empty() { say(mut s, good) }, .Err(e) => say(mut s, e.message) }
+}
+
+pub fn copy_picture(path: str, mut s: State) needs { Sharing, shell.Mac } { told(try share.copy_image(path, share.general_board()), "", mut s) }
+
+pub fn copy_file(e: shell.Entry, mut s: State) needs { Sharing, shell.Mac } {
+    let r = if e.kind == .Image { try share.copy_image(e.path, share.general_board()) } else { try share.copy_file(e.path, share.general_board()) }
+    told(r, "Copied", mut s)
+}
+
+pub fn pin_picture(path: str, mut s: State) needs { Sharing, shell.Mac } {
+    if (try share.pin(path, share.PinOptions { auto_fade: s.settings.pin_fade })) is .Err(e) { say(mut s, e.message) }
+}
+
+pub fn show_quick(_path: str, picture: str, mut s: State) needs { Sharing, shell.Mac } {
+    if (try share.quick_show(picture, share.QuickOptions {})) is .Err(e) { say(mut s, e.message) }
+}
+
+/// Reads the text of a picture. The text goes to the clipboard when `ocr.done` comes.
+pub fn read_text(path: str, mut s: State) needs { Sharing, shell.Mac } { told(try share.ocr(path), "", mut s) }
+
+/// The Keychain account for the secret of the current service.
+fn secret_account(s: State) -> str { "${s.settings.upload.service}:${s.settings.upload.endpoint}" }
+
+pub fn save_secret(mut s: State) needs { Sharing, shell.Mac } {
+    let value = std.Redacted.new(std.mem.replace(mut s.secret, ""))
+    told(try share.secret_store(share.secret_service(), secret_account(s), value), "The secret is in the Keychain", mut s)
+    check_secret(mut s)
+}
+
+pub fn check_secret(mut s: State) needs { Sharing } {
+    let found = share.secret_read(share.secret_service(), secret_account(s)) ?? .None
+    s.has_secret = found.is_some()
+}
+
+/// Starts or stops the local share server, as the settings say.
+pub fn sharing_changed(mut s: State, c: Core) needs { Sharing, shell.Mac } {
+    let up = s.settings.upload
+    if up.enabled && up.service == "local" {
+        if share.server_port() == 0 {
+            let start = share.LocalShare { dir: shared_dir(c) }
+            if (try share.server_start(start.dir, start.port, start.lan)) is .Err(e) { say(mut s, e.message) }
+        }
+    } else { share.server_stop() }
+}
+
+/// The upload settings with their secret, or a sentence that says what is missing.
+fn upload_config(s: State, c: Core) -> Result<share.UploadConfig, str> needs { Sharing } {
+    let up = s.settings.upload
+    if up.service == "local" { return .Ok(share.UploadConfig.Local { config: share.LocalShare { dir: shared_dir(c) } }) }
+    if up.endpoint.is_empty() { return .Err("Set the upload address in Settings first.") }
+    let secret = share.secret_read(share.secret_service(), secret_account(s)) ?? .None
+    if up.service == "s3" {
+        let .Some(key) = secret else { return .Err("Save the S3 secret in Settings first.") }
+        return .Ok(share.UploadConfig.S3 { config: share.S3Upload {
+            endpoint: up.endpoint.clone(), region_name: up.s3_region.clone(), bucket: up.bucket.clone(), prefix: up.path_prefix.clone()
+            keys: share.AwsKeys { access_key: up.access_key_id.clone(), secret_key: key.clone(), session_token: std.Redacted.new("") }, public_url: up.public_url.clone()
+        } })
+    }
+    let headers: Vec<share.Header> = []
+    if secret is .Some(token) { headers.push(share.Header.new("Authorization", "Bearer ${token.expose()}")) }
+    .Ok(share.UploadConfig.Http { config: share.HttpUpload {
+        url: up.endpoint.clone(), method: .PostForm { field: "file" }, headers, link: .Json { path: "url" }
+    } })
+}
+
+/// Starts an upload. It never starts before the user turns uploads on.
+pub fn upload_file(path: str, mut s: State, c: Core) needs { Sharing, shell.Mac } {
+    if !s.settings.upload.enabled { say(mut s, "Turn on uploads in Settings, Sharing first."); s.settings_open = true; s.tab = 3; return }
+    match upload_config(s, c) {
+        .Err(text) => say(mut s, text)
+        .Ok(config) => { if (try share.upload(path, config)) is .Err(e) { say(mut s, e.message) } else { s.progress = "Uploading…" } }
+    }
+}
+
+/// The history id for a file: a capture, its thumbnail, or a picture that an editor exported.
+fn entry_for(path: str, c: Core) -> str {
+    for x in c.exports { if x.0 == path { return x.1.clone() } }
+    for e in c.history.all() { if e.path == path || e.thumb == path { return e.id.clone() } }
+    ""
+}
+
+/// Handles the events of the share package.
+pub fn sharing_event(e: native.Event, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let f = e.payload.split("\t")
+    match e.kind {
+        "ocr.done" => {
+            let (path, text) = share.parse_ocr(e.payload)
+            let id = entry_for(path, c)
+            if !id.is_empty() { let _ = try c.history.set_ocr(id, text) }
+            drop_scratch(path, mut c)
+            if text.trim().is_empty() { say(mut s, "No text found"); return }
+            told(try share.copy_text(text, share.general_board()), "Text copied", mut s)
+            refresh_rows(mut s, c)
+        }
+        "ocr.detail" => {
+            let found = share.parse_boxes(e.payload)
+            let rects = [annotate.Rect { x: h.rect.x, y: h.rect.y, w: h.rect.w, h: h.rect.h } for h in share.find_sensitive(found.boxes)]
+            for w in mut s.editors { if w.state.path == found.path { editor.apply_sensitive(mut w.state, rects) } }
+        }
+        "ocr.error" => {
+            drop_scratch(f[0], mut c)
+            for w in mut s.editors { if w.state.path == f[0] { editor.set_busy(mut w.state, "") } }
+            say(mut s, if f.len() > 1 { f[1].clone() } else { "The text was not read." })
+        }
+        "upload.progress" => if f.len() > 1 { s.progress = "Uploading: ${f[1]}%" }
+        "upload.done" => {
+            s.progress = ""
+            if f.len() < 2 { return }
+            let id = entry_for(f[0], c)
+            if !id.is_empty() { let _ = try c.history.set_link(id, f[1]) }
+            if s.settings.upload.copy_link { told(try share.copy_text(f[1], share.general_board()), "Link copied: ${f[1]}", mut s) }
+            else { say(mut s, "Uploaded: ${f[1]}") }
+            refresh_rows(mut s, c)
+        }
+        "upload.error" => { s.progress = ""; say(mut s, if f.len() > 1 { f[1].clone() } else { "The upload failed." }) }
+        "pin.edit" => if f.len() > 1 { edit_path(f[1], mut s, mut c) }
+        "quick" => if share.parse_quick(e.payload) is .Some(q) { quick_action(q, mut s, mut c) }
+        _ => {}
+    }
+}
+
+/// Takes `path` out of the list of our own temporary pictures. False when it is not there.
+fn take_scratch(mut list: Vec<str>, path: str) -> bool {
+    let before = list.len()
+    list.retain { p => p != path }
+    list.len() < before
+}
+
+/// Deletes a picture that we made only for text recognition. All other files stay.
+fn drop_scratch(path: str, mut c: Core) needs { std.sys.Fs } {
+    if take_scratch(mut c.scratch, path) { let _ = try std.sys.Fs.remove(path) }
+}
+
+fn edit_path(path: str, mut s: State, mut c: Core) needs { shell.Mac, raster.Native, std.sys.Fs } {
+    if c.history.get(entry_for(path, c)) is .Some(e) { open_entry(e, mut s, mut c) }
+}
+
+fn quick_action(q: share.QuickAction, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let .Some(e) = c.history.get(entry_for(q.path, c)) else { return }
+    match q.action {
+        "copy" => copy_file(e, mut s)
+        "save" => if save_copy(e.path, e.mode, e.w, e.h, mut s, c) is .Some(out) { say(mut s, "Saved: ${out}") }
+        "edit" => open_entry(e, mut s, mut c)
+        "pin" => pin_picture(q.path, mut s)
+        "upload" => upload_file(e.path, mut s, c)
+        "ocr" => read_text(q.path, mut s)
+        _ => {}
+    }
+}
+
+/// A new path in the temporary folder. macOS deletes old files there.
+fn export_path() -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Env } fails { NotFound, std.sys.IoError } {
+    let dir = std.path.join(std.os.env("TMPDIR")?, "Coagulate")
+    std.sys.Fs.make_dir_all(dir)?
+    shell.unique_path(dir, shell.file_name("Edited {date} {time}", shell.NameParts { when: shell.now()? }), "png")?
+}
+
+/// Writes the picture of an editor to a private file and returns its path.
+fn export_editor(ix: u64, mut s: State, mut c: Core) -> Option<str> needs { raster.Native, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let made: Option<str> = try export_path()
+    let .Some(out) = made else {
+        editor.notify(mut s.editors[ix].state, "The temporary folder cannot be used.", .Bad)
+        return .None
+    }
+    if (try editor.export_to(s.editors[ix].state, out, 1.0)) is .Err(e) { editor.notify(mut s.editors[ix].state, e.message(), .Bad); return .None }
+    c.exports.push((out.clone(), s.editors[ix].entry.clone()))
+    .Some(out)
+}
+
+/// Saves the picture of an editor in `dir`, with the user's name rule and format.
+pub fn save_editor(id: u64, dir: str, mut s: State, c: Core) needs { raster.Native, std.sys.Fs, std.sys.Clock } {
+    let .Some(ix) = s.editors.find_index { w => w.id == id } else { return }
+    let out = try {
+        let parts = shell.NameParts { app: c.front.clone(), mode: "edited", when: shell.now()? }
+        s.settings.next_path(dir, parts, s.settings.format.ext())?
+    } catch { std.sys.IoError { .. } => { editor.notify(mut s.editors[ix].state, "The save folder cannot be used.", .Bad); return } }
+    s.dirty = true
+    match try editor.export_to(s.editors[ix].state, out, s.settings.jpeg_quality.to_f64() / 100.0) {
+        .Ok(_) => { editor.mark_saved(mut s.editors[ix].state); s.editors[ix].warned = false; editor.notify(mut s.editors[ix].state, "Saved: ${out}", .Good) }
+        .Err(e) => editor.notify(mut s.editors[ix].state, e.message(), .Bad)
+    }
+}
+
+/// Closes an editor. The first close of unsaved work only shows a message.
+pub fn close_editor(id: u64, mut s: State) {
+    let .Some(ix) = s.editors.find_index { w => w.id == id } else { return }
+    if s.editors[ix].state.is_dirty() && !s.editors[ix].warned {
+        s.editors[ix].warned = true
+        editor.notify(mut s.editors[ix].state, "This picture is not saved. Save it, or close again to discard the changes.", .Bad)
+        return
+    }
+    s.editors.retain { w => w.id != id }
+}
+
+/// True when an editor has unsaved work and the user did not see the message yet.
+pub fn unsaved_work(mut s: State) -> bool {
+    let found = false
+    for w in mut s.editors {
+        if !w.state.is_dirty() || w.warned { continue }
+        w.warned = true
+        found = true
+        editor.notify(mut w.state, "This picture is not saved. Save it, or quit again to discard the changes.", .Bad)
+    }
+    found
+}
+
+/// Does what the user asked for in each editor.
+pub fn serve_editors(mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let ix: u64 = 0
+    while ix < s.editors.len() {
+        let id = s.editors[ix].id
+        let wanted = editor.take_requests(mut s.editors[ix].state)
+        for r in wanted { serve(r, ix, id, mut s, mut c) }
+        ix += 1
+    }
+}
+
+fn answer(r: Result<(), share.ShareError>, good: str, ix: u64, mut s: State) {
+    match r {
+        .Ok(_) => if !good.is_empty() { editor.notify(mut s.editors[ix].state, good, .Good) }
+        .Err(e) => editor.notify(mut s.editors[ix].state, e.message, .Bad)
+    }
+}
+
+fn serve(r: editor.Request, ix: u64, id: u64, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+    let leaves = match r { .Share { .. } | .Upload | .Drag => true, _ => false }
+    if leaves && s.editors[ix].state.is_exposed() {
+        editor.notify(mut s.editors[ix].state, "The blur is off, so private parts are visible. Turn the marks on first.", .Bad)
+        return
+    }
+    match r {
+        .Close => s.todo.push(Msg.Close { win: .Editor { id } })
+        .Ocr { source } => answer(try share.ocr(source), "", ix, mut s)
+        .HideSensitive { source } => {
+            editor.set_busy(mut s.editors[ix].state, "Looking for sensitive text…")
+            if (try share.ocr_detail(source)) is .Err(e) {
+                editor.set_busy(mut s.editors[ix].state, "")
+                editor.notify(mut s.editors[ix].state, e.message, .Bad)
+            }
+        }
+        .Save { .. } => match try s.settings.save_dir() {
+            .Ok(dir) => save_editor(id, dir, mut s, c)
+            .Err(_) => editor.notify(mut s.editors[ix].state, "The home folder is not known.", .Bad)
+        }
+        .SaveAs { .. } => { c.folder_for = id; let _ = try shell.choose_folder(s.settings.save_dir() ?? "/", "Save here") }
+        .Copy => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.copy_image(p, share.general_board()), "Copied", ix, mut s) }
+        .Share { x, y } => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.share_sheet(p, .KeyWindow { x, y, w: 1.0, h: 1.0 }), "", ix, mut s) }
+        .Drag => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.begin_drag(p, 0), "", ix, mut s) }
+        .Pin => if export_editor(ix, mut s, mut c) is .Some(p) { pin_picture(p, mut s) }
+        .Upload => if export_editor(ix, mut s, mut c) is .Some(p) { upload_file(p, mut s, c) }
+    }
+}

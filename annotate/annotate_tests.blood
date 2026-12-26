@@ -1,0 +1,766 @@
+namespace annotate
+
+priv fn pt(x: f64, y: f64) -> Point { Point { x, y } }
+priv fn near(a: f64, b: f64) -> bool { (a - b).abs() < 0.0001 }
+priv fn doc() -> Document { Document.new(400.0, 300.0) }
+
+/// Draws with `tool` from `a` to `b` through one middle point. Returns the new id, or 0.
+priv fn stroke(mut d: Document, tool: Tool, a: Point, b: Point) -> u64 { stroke_with(mut d, tool, a, b, Mods.none()) }
+
+priv fn stroke_with(mut d: Document, tool: Tool, a: Point, b: Point, mods: Mods) -> u64 {
+    d.begin(tool, a, mods, 4.0)
+    d.drag(pt((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), mods)
+    match d.end(b, mods) {
+        .Created { id } => id,
+        .EditText { id } => {
+            assert d.set_text(id, "hello")
+            assert d.finish_text_edit()
+            id
+        }
+        .Nothing | .Changed => 0,
+    }
+}
+
+priv fn layer_tools() -> Vec<Tool> {
+    [.Arrow, .Line, .Rect, .RoundRect, .Ellipse, .Pen, .Text, .Blur, .Pixelate, .Highlight, .Magnifier, .Step, .Emoji]
+}
+
+priv fn bounds_of(d: Document, id: u64) -> Rect {
+    let .Some(l) = d.layer(id) else { return Rect.new(-1.0, -1.0, -1.0, -1.0) }
+    l.bounds()
+}
+
+priv fn order(d: Document) -> Vec<u64> { [l.id for l in d.layers()] }
+
+test "each tool makes one selected layer, one undo step and at least one draw op" {
+    for tool in layer_tools() {
+        let d = doc()
+        let id = stroke(mut d, tool, pt(50.0, 60.0), pt(120.0, 100.0))
+        assert id == 1
+        assert d.layers().len() == 1
+        assert d.layers()[0].shape.tool() == tool
+        assert d.selection().to_vec() == [1]
+        assert d.draw_ops().len() == 1
+        assert d.undo()
+        assert d.layers().len() == 0
+        assert d.selection().len() == 0
+        assert !d.can_undo()
+        assert d.redo()
+        assert d.layers()[0].id == 1
+        assert !d.can_redo()
+    }
+}
+
+test "a click without size makes no layer and no undo step" {
+    let tools: Vec<Tool> = [.Arrow, .Line, .Rect, .RoundRect, .Ellipse, .Pen, .Blur, .Pixelate, .Highlight, .Magnifier, .Crop]
+    for tool in tools {
+        let d = doc()
+        let p = pt(50.0, 60.0)
+        assert stroke(mut d, tool, p, p) == 0
+        assert d.layers().len() == 0
+        assert d.crop().is_none()
+        assert !d.can_undo()
+        assert d.selection().len() == 0
+    }
+    // A box with no height is also empty.
+    let d = doc()
+    assert stroke(mut d, .Rect, pt(10.0, 10.0), pt(90.0, 10.0)) == 0
+    // A click does not drop the redo steps.
+    let _ = stroke(mut d, .Rect, pt(10.0, 10.0), pt(90.0, 90.0))
+    assert d.undo()
+    assert stroke(mut d, .Rect, pt(10.0, 10.0), pt(10.0, 10.0)) == 0
+    assert d.can_redo()
+}
+
+test "boxes are normal for a drag in each direction" {
+    let d = doc()
+    let id = stroke(mut d, .Rect, pt(100.0, 90.0), pt(40.0, 50.0))
+    assert bounds_of(d, id) == Rect.new(40.0, 50.0, 60.0, 40.0)
+}
+
+test "shift makes squares and 45-degree lines, alt draws from the center" {
+    let d = doc()
+    let shift = Mods { shift: true, alt: false }
+    let a = stroke_with(mut d, .Ellipse, pt(100.0, 100.0), pt(70.0, 160.0), shift)
+    assert bounds_of(d, a) == Rect.new(40.0, 100.0, 60.0, 60.0)
+    let b = stroke_with(mut d, .Line, pt(10.0, 10.0), pt(80.0, 14.0), shift)
+    assert bounds_of(d, b) == Rect.new(10.0, 10.0, 70.0, 0.0)
+    let c = stroke_with(mut d, .Arrow, pt(10.0, 10.0), pt(50.0, 56.0), shift)
+    assert bounds_of(d, c) == Rect.new(10.0, 10.0, 43.0, 43.0)
+    let e = stroke_with(mut d, .Rect, pt(100.0, 100.0), pt(110.0, 120.0), Mods { shift: false, alt: true })
+    assert bounds_of(d, e) == Rect.new(90.0, 80.0, 20.0, 40.0)
+    let f = stroke_with(mut d, .Pen, pt(10.0, 10.0), pt(10.0, 90.0), shift)
+    let .Some(l) = d.layer(f) else { assert false; return }
+    assert l.shape == Shape.Pen { points: [pt(10.0, 10.0), pt(10.0, 90.0)] }
+}
+
+test "snap_angle keeps all eight directions" {
+    let o = pt(0.0, 0.0)
+    assert snap_angle(o, pt(10.0, 1.0)) == pt(10.0, 0.0)
+    assert snap_angle(o, pt(10.0, 8.0)) == pt(9.0, 9.0)
+    assert snap_angle(o, pt(1.0, 10.0)) == pt(0.0, 10.0)
+    assert snap_angle(o, pt(-10.0, 8.0)) == pt(-9.0, 9.0)
+    assert snap_angle(o, pt(-10.0, 1.0)) == pt(-10.0, 0.0)
+    assert snap_angle(o, pt(-10.0, -1.0)) == pt(-10.0, 0.0)
+    assert snap_angle(o, pt(-10.0, -8.0)) == pt(-9.0, -9.0)
+    assert snap_angle(o, pt(1.0, -10.0)) == pt(0.0, -10.0)
+    assert snap_angle(o, pt(10.0, -8.0)) == pt(9.0, -9.0)
+}
+
+test "the pen keeps its path and drops points that are too near" {
+    let d = doc()
+    d.begin(.Pen, pt(0.0, 0.0), Mods.none(), 4.0)
+    d.drag(pt(0.2, 0.2), Mods.none())
+    d.drag(pt(10.0, 0.0), Mods.none())
+    d.drag(pt(10.0, 10.0), Mods.none())
+    assert d.end(pt(10.0, 10.0), Mods.none()) == GestureResult.Created { id: 1 }
+    assert d.layers()[0].shape == Shape.Pen { points: [pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0)] }
+    let smooth = smooth_path([pt(0.0, 0.0), pt(10.0, 0.0), pt(10.0, 10.0)])
+    assert smooth[0] == pt(0.0, 0.0)
+    assert smooth[smooth.len() - 1] == pt(10.0, 10.0)
+    assert smooth.len() > 3
+    assert !smooth.contains(pt(10.0, 0.0))
+}
+
+test "hit test uses the stroke distance for lines" {
+    let d = doc()
+    let id = stroke(mut d, .Line, pt(10.0, 10.0), pt(110.0, 10.0))
+    // Width 4: the painted part reaches 2 pixels from the middle.
+    assert d.hit_test(pt(60.0, 12.0), 0.0) == Option.Some(id)
+    assert d.hit_test(pt(60.0, 13.0), 0.0).is_none()
+    assert d.hit_test(pt(60.0, 13.0), 2.0) == Option.Some(id)
+    assert d.hit_test(pt(114.0, 10.0), 1.0).is_none()
+}
+
+test "hit test finds the arrow head and the pen path" {
+    let d = doc()
+    let arrow = stroke(mut d, .Arrow, pt(10.0, 50.0), pt(110.0, 50.0))
+    // The head is 16 long and 8 to each side.
+    assert d.hit_test(pt(96.0, 56.0), 0.0) == Option.Some(arrow)
+    assert d.hit_test(pt(80.0, 56.0), 0.0).is_none()
+    let pen = stroke(mut d, .Pen, pt(200.0, 100.0), pt(300.0, 200.0))
+    assert d.hit_test(pt(250.0, 151.0), 0.0) == Option.Some(pen)
+    assert d.hit_test(pt(250.0, 190.0), 2.0).is_none()
+}
+
+test "an edge wins over the inside of the box above it" {
+    let d = doc()
+    let small = stroke(mut d, .Rect, pt(100.0, 100.0), pt(150.0, 150.0))
+    let big = stroke(mut d, .Rect, pt(50.0, 50.0), pt(250.0, 250.0))
+    assert d.hit_test(pt(100.0, 120.0), 1.0) == Option.Some(small)
+    assert d.hit_test(pt(125.0, 125.0), 1.0) == Option.Some(big)
+    assert d.hit_test(pt(50.0, 120.0), 1.0) == Option.Some(big)
+    assert d.hit_test(pt(40.0, 40.0), 1.0).is_none()
+    // A solid box covers the box below.
+    assert d.select(big)
+    assert d.restyle(.Fill { on: true })
+    assert d.hit_test(pt(100.0, 120.0), 1.0) == Option.Some(big)
+}
+
+test "the corner of an ellipse box is not a hit" {
+    let d = doc()
+    let id = stroke(mut d, .Ellipse, pt(100.0, 100.0), pt(200.0, 200.0))
+    assert d.hit_test(pt(104.0, 104.0), 1.0).is_none()
+    assert d.hit_test(pt(100.0, 150.0), 1.0) == Option.Some(id)
+    assert d.hit_test(pt(150.0, 150.0), 1.0) == Option.Some(id)
+}
+
+test "handles: 8 for boxes, 4 for text, 2 for lines, 3 for a magnifier" {
+    for tool in layer_tools() {
+        let d = doc()
+        let _ = stroke(mut d, tool, pt(50.0, 60.0), pt(120.0, 100.0))
+        let want: u64 = match tool {
+            .Arrow | .Line => 2, .Magnifier => 3, .Text | .Step | .Emoji => 4, _ => 8,
+        }
+        assert d.overlay().handles.len() == want
+        assert d.overlay().outlines.len() == 1
+        // Each handle does something, and one undo reverts it.
+        for h in d.overlay().handles {
+            let before = d.layers()[0].clone()
+            d.begin(.Select, h.at, Mods.none(), 2.0)
+            d.drag(pt(h.at.x + 5.0, h.at.y + 7.0), Mods.none())
+            assert d.end(pt(h.at.x + 11.0, h.at.y + 13.0), Mods.none()) == GestureResult.Changed
+            assert d.layers()[0] != before
+            assert d.undo()
+            assert d.layers()[0] == before
+            assert d.select(1)
+        }
+    }
+}
+
+test "a handle moves only its sides and can cross over" {
+    let r = Rect.new(10.0, 20.0, 40.0, 30.0)
+    assert drag_rect(r, .SE, 5.0, 6.0, false) == Rect.new(10.0, 20.0, 45.0, 36.0)
+    assert drag_rect(r, .N, 5.0, 6.0, false) == Rect.new(10.0, 26.0, 40.0, 24.0)
+    assert drag_rect(r, .W, -10.0, 6.0, false) == Rect.new(0.0, 20.0, 50.0, 30.0)
+    assert drag_rect(r, .E, -60.0, 0.0, false) == Rect.new(-10.0, 20.0, 20.0, 30.0)
+    // Shift keeps the shape; the opposite corner stays.
+    assert drag_rect(r, .SE, 40.0, 0.0, true) == Rect.new(10.0, 20.0, 80.0, 60.0)
+    assert drag_rect(r, .NW, -40.0, 0.0, true) == Rect.new(-30.0, -10.0, 80.0, 60.0)
+}
+
+test "a line end snaps to 45 degrees with shift" {
+    let d = doc()
+    let _ = stroke(mut d, .Line, pt(10.0, 10.0), pt(100.0, 50.0))
+    d.begin(.Select, pt(100.0, 50.0), Mods.none(), 3.0)
+    let _ = d.end(pt(100.0, 12.0), Mods { shift: true, alt: false })
+    assert d.layers()[0].shape == Shape.Line { a: pt(10.0, 10.0), b: pt(100.0, 10.0) }
+}
+
+test "text, badge and emoji change size in proportion" {
+    let d = doc()
+    let id = stroke(mut d, .Text, pt(50.0, 60.0), pt(50.0, 60.0))
+    let r = bounds_of(d, id)
+    d.begin(.Select, pt(r.right(), r.bottom()), Mods.none(), 2.0)
+    let _ = d.end(pt(r.right() + r.w, r.bottom()), Mods.none())
+    let .Some(l) = d.layer(id) else { assert false; return }
+    assert near(l.style.font_size, 48.0)
+    assert near(l.bounds().w / l.bounds().h, r.w / r.h)
+    assert l.bounds().x == r.x
+    // It cannot get smaller than the smallest font.
+    let q = l.bounds()
+    d.begin(.Select, pt(q.right(), q.bottom()), Mods.none(), 2.0)
+    let _ = d.end(pt(-500.0, -500.0), Mods.none())
+    let .Some(m) = d.layer(id) else { assert false; return }
+    assert near(m.style.font_size, 4.0)
+}
+
+test "move: one gesture with many moves is one step" {
+    let d = doc()
+    let id = stroke(mut d, .Rect, pt(50.0, 50.0), pt(90.0, 90.0))
+    d.begin(.Select, pt(70.0, 70.0), Mods.none(), 2.0)
+    for i in 0..20 { d.drag(pt(70.0 + i.to_f64(), 70.0), Mods.none()) }
+    assert d.end(pt(100.0, 75.0), Mods.none()) == GestureResult.Changed
+    assert bounds_of(d, id) == Rect.new(80.0, 55.0, 40.0, 40.0)
+    assert d.undo()
+    assert bounds_of(d, id) == Rect.new(50.0, 50.0, 40.0, 40.0)
+    // Shift keeps one axis.
+    d.begin(.Select, pt(70.0, 70.0), Mods.none(), 2.0)
+    let _ = d.end(pt(100.0, 75.0), Mods { shift: true, alt: false })
+    assert bounds_of(d, id) == Rect.new(80.0, 50.0, 40.0, 40.0)
+    // A click only selects.
+    assert d.undo()
+    d.begin(.Select, pt(70.0, 70.0), Mods.none(), 2.0)
+    assert d.end(pt(70.0, 70.0), Mods.none()) == GestureResult.Nothing
+    assert d.can_redo()
+}
+
+test "cancel puts everything back" {
+    let d = doc()
+    let id = stroke(mut d, .Rect, pt(50.0, 50.0), pt(90.0, 90.0))
+    d.begin(.Select, pt(70.0, 70.0), Mods.none(), 2.0)
+    d.drag(pt(200.0, 200.0), Mods.none())
+    assert d.is_dragging()
+    d.cancel()
+    assert !d.is_dragging()
+    assert bounds_of(d, id) == Rect.new(50.0, 50.0, 40.0, 40.0)
+    // Undo in a gesture only cancels it.
+    d.begin(.Arrow, pt(1.0, 1.0), Mods.none(), 2.0)
+    d.drag(pt(50.0, 50.0), Mods.none())
+    assert d.layers().len() == 2
+    assert d.undo()
+    assert order(d) == [id]
+    assert d.selection().to_vec() == [id]
+    d.drag(pt(9.0, 9.0), Mods.none())
+    assert d.end(pt(9.0, 9.0), Mods.none()) == GestureResult.Nothing
+}
+
+test "shift-click and the marquee select more layers; they move together" {
+    let d = doc()
+    let a = stroke(mut d, .Rect, pt(10.0, 10.0), pt(30.0, 30.0))
+    let b = stroke(mut d, .Rect, pt(50.0, 10.0), pt(70.0, 30.0))
+    let c = stroke(mut d, .Line, pt(200.0, 200.0), pt(250.0, 200.0))
+    d.begin(.Select, pt(5.0, 5.0), Mods.none(), 2.0)
+    d.drag(pt(80.0, 40.0), Mods.none())
+    assert d.overlay().marquee == Option.Some(Rect.new(5.0, 5.0, 75.0, 35.0))
+    assert d.end(pt(80.0, 40.0), Mods.none()) == GestureResult.Nothing
+    assert d.overlay().marquee.is_none()
+    assert d.selection().to_vec() == [a, b]
+    assert d.overlay().handles.len() == 0
+    let shift = Mods { shift: true, alt: false }
+    d.begin(.Select, pt(220.0, 200.0), shift, 2.0)
+    let _ = d.end(pt(220.0, 200.0), shift)
+    assert d.selection().to_vec() == [a, b, c]
+    d.begin(.Select, pt(60.0, 20.0), shift, 2.0)
+    let _ = d.end(pt(60.0, 20.0), shift)
+    assert d.selection().to_vec() == [a, c]
+    d.begin(.Select, pt(20.0, 20.0), Mods.none(), 2.0)
+    let _ = d.end(pt(25.0, 20.0), Mods.none())
+    assert bounds_of(d, a).x == 15.0
+    assert bounds_of(d, b).x == 50.0
+    assert bounds_of(d, c).x == 205.0
+    d.begin(.Select, pt(390.0, 290.0), Mods.none(), 2.0)
+    let _ = d.end(pt(390.0, 290.0), Mods.none())
+    assert d.selection().len() == 0
+    assert d.select_all() == 3
+}
+
+test "delete, duplicate and nudge" {
+    let d = doc()
+    assert !d.delete_selection()
+    assert !d.duplicate_selection()
+    let a = stroke(mut d, .Rect, pt(10.0, 10.0), pt(30.0, 30.0))
+    assert d.duplicate_selection()
+    assert d.selection().to_vec() == [2]
+    assert bounds_of(d, 2) == Rect.new(22.0, 22.0, 20.0, 20.0)
+    assert d.move_selection(1.0, -2.0)
+    assert bounds_of(d, 2) == Rect.new(23.0, 20.0, 20.0, 20.0)
+    assert !d.move_selection(0.0, 0.0)
+    assert !d.move_selection(std.f64.NAN, 0.0)
+    assert d.delete_selection()
+    assert order(d) == [a]
+    assert d.undo()
+    assert d.undo()
+    assert bounds_of(d, 2) == Rect.new(22.0, 22.0, 20.0, 20.0)
+    assert d.delete(a)
+    assert !d.delete(99)
+    assert order(d) == [2]
+    // An id is not used again after undo.
+    assert d.undo()
+    assert d.undo()
+    assert stroke(mut d, .Rect, pt(10.0, 10.0), pt(30.0, 30.0)) == 3
+}
+
+test "layer order" {
+    let d = doc()
+    for i in 0..4 { let _ = stroke(mut d, .Rect, pt(10.0, 10.0), pt(30.0 + i.to_f64(), 30.0)) }
+    assert d.select(4)
+    assert !d.bring_forward()
+    assert d.select(1)
+    assert !d.send_backward()
+    assert d.bring_forward()
+    assert order(d) == [2, 1, 3, 4]
+    assert d.select_many([2, 1]) == 2
+    assert d.bring_forward()
+    assert order(d) == [3, 2, 1, 4]
+    assert d.send_backward()
+    assert order(d) == [2, 1, 3, 4]
+    assert d.bring_to_front()
+    assert order(d) == [3, 4, 2, 1]
+    assert d.send_to_back()
+    assert order(d) == [2, 1, 3, 4]
+    for _ in 0..5 { assert d.undo() }
+    assert order(d) == [1, 2, 3, 4]
+}
+
+test "restyle changes the selection and the default, and undo reverts only the layer" {
+    let d = doc()
+    let id = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    let was = Style.default()
+    assert d.restyle(.Color { rgb: 0x112233 })
+    assert d.restyle(.Width { px: 9.0 })
+    assert d.restyle(.Opacity { value: 0.5 })
+    assert !d.restyle(.Opacity { value: 0.5 })
+    assert d.layers()[0].style == Style { color: 0x112233, width: 9.0, opacity: 0.5, ..was }
+    assert d.undo()
+    assert d.undo()
+    assert d.layers()[0].style == Style { color: 0x112233, ..was }
+    assert d.redo()
+    assert d.layers()[0].style.width == 9.0
+    assert d.undo()
+    assert d.undo()
+    assert d.layers()[0].style == was
+    assert d.layers()[0].id == id
+    // The next layer has the new default.
+    let next = stroke(mut d, .Line, pt(10.0, 10.0), pt(60.0, 60.0))
+    let .Some(l) = d.layer(next) else { assert false; return }
+    assert l.style == Style { color: 0x112233, width: 9.0, opacity: 0.5, ..was }
+    // Without a selection only the default changes.
+    d.clear_selection()
+    assert !d.restyle(.Color { rgb: 0xABCDEF })
+    assert d.default_style(.Arrow).color == 0xABCDEF
+}
+
+test "style values stay in range" {
+    let s = Style.default()
+    assert s.with(.Width { px: -5.0 }).width == 1.0
+    assert s.with(.Opacity { value: 7.0 }).opacity == 1.0
+    assert s.with(.FontSize { px: 0.0 }).font_size == 4.0
+    assert s.with(.Width { px: std.f64.NAN }) == s
+    assert s.with(.Color { rgb: 0xFF112233 }).color == 0x112233
+}
+
+test "a slider series is one step" {
+    let d = doc()
+    let _ = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    for i in 5..30 { assert d.restyle_live(.Width { px: i.to_f64() }) }
+    d.end_live()
+    assert d.restyle_live(.Width { px: 50.0 })
+    assert d.restyle_live(.Opacity { value: 0.3 })
+    assert d.undo()
+    assert d.layers()[0].style.width == 50.0
+    assert d.undo()
+    assert d.layers()[0].style.width == 29.0
+    assert d.undo()
+    assert d.layers()[0].style.width == 4.0
+    assert d.layers().len() == 1
+}
+
+test "a group is one step" {
+    let d = doc()
+    d.begin_group()
+    let a = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    assert d.restyle(.Color { rgb: 1 })
+    assert d.duplicate_selection()
+    assert d.delete(a)
+    assert d.end_group()
+    assert order(d) == [2]
+    assert d.undo()
+    assert d.layers().len() == 0
+    assert !d.can_undo()
+    d.begin_group()
+    assert !d.end_group()
+    assert d.can_redo()
+}
+
+test "highlighter has its own color" {
+    let d = doc()
+    let h = stroke(mut d, .Highlight, pt(10.0, 10.0), pt(60.0, 60.0))
+    assert d.layers()[0].style.color == 0xFFE14D
+    assert d.restyle(.Color { rgb: 0x00FF00 })
+    assert d.default_style(.Highlight).color == 0x00FF00
+    assert d.default_style(.Rect).color == Style.default().color
+    assert d.shown_style(.Rect).color == 0x00FF00
+    assert h == 1
+}
+
+test "highlighter snaps to detected rectangles" {
+    let d = doc()
+    let outer = Rect.new(20.0, 20.0, 200.0, 100.0)
+    let button = Rect.new(40.0, 40.0, 60.0, 20.0)
+    d.set_detected([outer, button, Rect.new(0.0, 0.0, 0.0, 5.0)])
+    // A click takes the smallest one.
+    let a = stroke(mut d, .Highlight, pt(50.0, 50.0), pt(50.0, 50.0))
+    assert bounds_of(d, a) == button
+    // A drag that is almost right snaps.
+    let b = stroke(mut d, .Highlight, pt(38.0, 41.0), pt(97.0, 62.0))
+    assert bounds_of(d, b) == button
+    // A drag that is far from all of them does not snap, and alt turns snapping off.
+    let c = stroke(mut d, .Highlight, pt(150.0, 90.0), pt(180.0, 100.0))
+    assert bounds_of(d, c) == Rect.new(150.0, 90.0, 30.0, 10.0)
+    let e = stroke_with(mut d, .Highlight, pt(38.0, 41.0), pt(97.0, 62.0), Mods { shift: false, alt: true })
+    assert bounds_of(d, e) == Rect.new(38.0, 41.0, 59.0, 21.0)
+    assert stroke(mut d, .Highlight, pt(300.0, 250.0), pt(300.0, 250.0)) == 0
+    assert d.snap_rect(pt(150.0, 90.0)) == Option.Some(outer)
+}
+
+test "hide one, hide all" {
+    let d = doc()
+    let a = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    let b = stroke(mut d, .Rect, pt(110.0, 10.0), pt(160.0, 60.0))
+    assert d.set_hidden(a, true)
+    assert d.draw_ops().len() == 1
+    assert d.hit_test(pt(10.0, 30.0), 1.0).is_none()
+    assert d.set_all_hidden(true)
+    assert d.draw_ops().len() == 0
+    assert d.select_all() == 0
+    assert d.set_all_hidden(false)
+    assert d.draw_ops().len() == 1
+    assert d.set_all_hidden(true)
+    assert d.set_hidden(a, false)
+    let .Some(lb) = d.layer(b) else { assert false; return }
+    assert lb.hidden
+    assert d.draw_ops().len() == 1
+    assert d.undo()
+    assert d.all_hidden()
+    // A new layer is always visible.
+    let _ = stroke(mut d, .Rect, pt(10.0, 100.0), pt(60.0, 160.0))
+    assert !d.all_hidden()
+    // A hidden selected layer has no handles.
+    assert d.select(a)
+    assert d.overlay().handles.len() == 0
+}
+
+test "a new text and its typing are one step" {
+    let d = doc()
+    d.begin(.Text, pt(50.0, 60.0), Mods.none(), 4.0)
+    assert d.end(pt(50.0, 60.0), Mods.none()) == GestureResult.EditText { id: 1 }
+    assert d.editing_text() == Option.Some(1)
+    assert d.set_text(1, "a")
+    assert d.set_text(1, "ab")
+    assert d.restyle(.TextBg { on: true })
+    assert d.editing_text() == Option.Some(1)
+    assert d.finish_text_edit()
+    assert d.undo()
+    assert d.layers().len() == 0
+    assert !d.can_undo()
+    assert d.redo()
+    // A later edit is a second step. A click with the text tool on the text starts it.
+    d.begin(.Text, pt(55.0, 60.0), Mods.none(), 4.0)
+    assert d.end(pt(55.0, 60.0), Mods.none()) == GestureResult.EditText { id: 1 }
+    assert d.set_text(1, "abc")
+    assert d.undo()
+    let .Some(l) = d.layer(1) else { assert false; return }
+    assert text_of_layer(l) == "ab"
+}
+
+priv fn text_of_layer(l: Layer) -> str {
+    if l.shape is .Text { text, .. } { return text.clone() }
+    ""
+}
+
+test "empty text leaves no layer" {
+    let d = doc()
+    d.begin(.Text, pt(50.0, 60.0), Mods.none(), 4.0)
+    let _ = d.end(pt(50.0, 60.0), Mods.none())
+    assert d.draw_ops().len() == 0
+    assert !d.finish_text_edit()
+    // Undo in a new, empty text only removes that text.
+    let box_id = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    d.begin(.Text, pt(150.0, 60.0), Mods.none(), 4.0)
+    let _ = d.end(pt(150.0, 60.0), Mods.none())
+    assert d.undo()
+    assert order(d) == [box_id]
+    assert d.editing_text().is_none()
+    assert d.undo()
+    assert d.layers().len() == 0
+    assert !d.can_undo()
+    let id = stroke(mut d, .Text, pt(50.0, 60.0), pt(50.0, 60.0))
+    assert d.start_text_edit(id)
+    assert d.set_text(id, "  ")
+    assert d.finish_text_edit()
+    assert d.layers().len() == 0
+    assert d.undo()
+    let .Some(l) = d.layer(id) else { assert false; return }
+    assert text_of_layer(l) == "hello"
+    assert d.set_text(id, "")
+    assert d.layers().len() == 0
+    assert !d.start_text_edit(id)
+}
+
+test "text size: an estimate, then the measured size; it scales with the font" {
+    let d = doc()
+    let id = stroke(mut d, .Text, pt(50.0, 60.0), pt(50.0, 60.0))
+    let steps_before = d.revision
+    assert d.set_text_size(id, 100.0, 30.0)
+    assert d.revision == steps_before + 1
+    assert bounds_of(d, id).w == 112.0
+    assert d.restyle(.FontSize { px: 48.0 })
+    assert bounds_of(d, id).w == 224.0
+    assert estimate_text("ab\ncd", 20.0).h == 60.0
+    assert estimate_text("wide", 20.0).w > estimate_text("w", 20.0).w
+    assert !d.set_text_size(id, std.f64.NAN, 3.0)
+}
+
+test "text with a background has readable text" {
+    let d = doc()
+    let _ = stroke(mut d, .Text, pt(50.0, 60.0), pt(50.0, 60.0))
+    assert d.restyle(.TextBg { on: true })
+    assert d.restyle(.Color { rgb: 0xFFFF00 })
+    let ops = d.draw_ops()
+    let .Text { color, background, text, .. } = ops[0] else { assert false; return }
+    assert color == 0x000000
+    assert background == Option.Some(0xFFFF00u32)
+    assert text == "hello"
+}
+
+test "step numbers follow delete, undo and layer order" {
+    let d = doc()
+    for i in 0..3 { let _ = stroke(mut d, .Step, pt(50.0 * i.to_f64() + 40.0, 60.0), pt(50.0 * i.to_f64() + 40.0, 60.0)) }
+    let r = stroke(mut d, .Rect, pt(10.0, 100.0), pt(60.0, 160.0))
+    assert d.step_number(r).is_none()
+    assert d.step_number(3) == Option.Some(3)
+    assert d.delete(2)
+    assert d.step_number(1) == Option.Some(1)
+    assert d.step_number(3) == Option.Some(2)
+    assert d.undo()
+    assert d.step_number(3) == Option.Some(3)
+    // The paint order does not change the number.
+    assert d.select(3)
+    assert d.send_to_back()
+    assert d.step_number(3) == Option.Some(3)
+    let ops = d.draw_ops()
+    let .Step { text, .. } = ops[0] else { assert false; return }
+    assert text == "3"
+    assert d.duplicate_selection()
+    assert d.step_number(5) == Option.Some(4)
+    assert d.set_step_start(7)
+    assert d.step_number(1) == Option.Some(7)
+}
+
+test "emoji" {
+    let d = doc()
+    assert !d.set_emoji("🎉")
+    let id = stroke(mut d, .Emoji, pt(100.0, 100.0), pt(100.0, 100.0))
+    assert d.draw_ops() == [DrawOp.Emoji { rect: Rect.new(76.0, 76.0, 48.0, 48.0), text: "🎉", opacity: 1.0 }]
+    assert d.set_emoji("👍")
+    assert d.undo()
+    let .Some(l) = d.layer(id) else { assert false; return }
+    assert l.shape == Shape.Emoji { rect: Rect.new(76.0, 76.0, 48.0, 48.0), text: "🎉" }
+}
+
+test "magnifier: a drag sets the source radius and the lens goes to the free side" {
+    let d = doc()
+    let id = stroke(mut d, .Magnifier, pt(350.0, 50.0), pt(350.0, 70.0))
+    let .Some(l) = d.layer(id) else { assert false; return }
+    let .Magnifier { source, radius, lens, zoom } = l.shape else { assert false; return }
+    assert source == pt(350.0, 50.0)
+    assert radius == 20.0
+    assert lens.x < source.x && lens.y > source.y
+    let ops = d.draw_ops()
+    let .Magnifier { lens_radius, .. } = ops[0] else { assert false; return }
+    assert lens_radius == 20.0 * zoom
+    assert d.set_zoom(id, 100.0)
+    let .Some(m) = d.layer(id) else { assert false; return }
+    assert m.shape == Shape.Magnifier { source, radius, lens, zoom: 8.0 }
+}
+
+test "crop can be undone, moved and resized, and stays in the image" {
+    let d = doc()
+    let full = Rect.new(0.0, 0.0, 400.0, 300.0)
+    assert d.export_rect() == full
+    d.begin(.Crop, pt(50.4, 60.0), Mods.none(), 4.0)
+    assert d.end(pt(500.0, 160.0), Mods.none()) == GestureResult.Changed
+    assert d.crop() == Option.Some(Rect.new(50.0, 60.0, 350.0, 100.0))
+    d.begin(.Crop, pt(100.0, 100.0), Mods.none(), 4.0)
+    let _ = d.end(pt(50.0, 0.0), Mods.none())
+    assert d.export_rect() == Rect.new(0.0, 0.0, 350.0, 100.0)
+    d.begin(.Crop, pt(350.0, 100.0), Mods.none(), 4.0)
+    let _ = d.end(pt(200.0, 80.0), Mods.none())
+    assert d.export_rect() == Rect.new(0.0, 0.0, 200.0, 80.0)
+    assert d.undo()
+    assert d.undo()
+    assert d.undo()
+    assert d.crop().is_none()
+    assert !d.can_undo()
+    assert d.redo()
+    assert d.crop().is_some()
+    assert !d.set_crop(.Some(Rect.new(900.0, 900.0, 10.0, 10.0)))
+    assert d.set_crop(.Some(full))
+    assert d.crop().is_none()
+    // A click in the crop tool does not remove a crop.
+    assert d.set_crop(.Some(Rect.new(10.0, 10.0, 50.0, 50.0)))
+    d.begin(.Crop, pt(200.0, 200.0), Mods.none(), 4.0)
+    assert d.end(pt(200.0, 200.0), Mods.none()) == GestureResult.Nothing
+    assert d.crop().is_some()
+    assert d.set_crop(.None)
+}
+
+test "add_blurs is one step, below other layers, cut to the image" {
+    let d = doc()
+    let a = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    let n = d.add_blurs([Rect.new(390.0, 10.0, 50.0, 20.0), Rect.new(500.0, 0.0, 10.0, 10.0), Rect.new(5.0, 5.0, 100.0, 80.0), Rect.new(5.0, 5.0, 0.0, 8.0)])
+    assert n == 2
+    assert order(d) == [2, 3, a]
+    assert bounds_of(d, 2) == Rect.new(390.0, 10.0, 10.0, 20.0)
+    let ops = d.draw_ops()
+    let .Blur { radius, .. } = ops[1] else { assert false; return }
+    assert radius >= 20.0
+    assert d.undo()
+    assert order(d) == [a]
+    assert d.add_blurs([]) == 0
+    assert d.can_redo()
+}
+
+test "draw ops of outlined and solid shapes" {
+    let d = doc()
+    let _ = stroke(mut d, .RoundRect, pt(10.0, 10.0), pt(60.0, 26.0))
+    let rect = Rect.new(10.0, 10.0, 50.0, 16.0)
+    let color = Style.default().color
+    // The corner radius is not larger than half of the short side.
+    assert d.draw_ops() == [DrawOp.StrokeRect { rect, radius: 8.0, width: 4.0, color, opacity: 1.0 }]
+    assert d.restyle(.Fill { on: true })
+    assert d.draw_ops() == [DrawOp.FillRect { rect, radius: 8.0, color, opacity: 1.0 }]
+    assert d.restyle(.Opacity { value: 0.0 })
+    assert d.draw_ops().len() == 0
+    assert d.set_corner_radius(1, 3.0)
+    assert d.draw_ops_without(1).len() == 0
+}
+
+test "arrow outline is symmetric and ends at the tip" {
+    let o = arrow_outline(pt(0.0, 0.0), pt(100.0, 0.0), 4.0)
+    assert o == [pt(0.0, -2.0), pt(84.0, -2.0), pt(84.0, -8.0), pt(100.0, 0.0), pt(84.0, 8.0), pt(84.0, 2.0), pt(0.0, 2.0)]
+    // A short arrow is only a head.
+    assert arrow_outline(pt(0.0, 0.0), pt(6.0, 0.0), 4.0)[1].x == 0.0
+}
+
+test "resize to a rectangle" {
+    for tool in layer_tools() {
+        let d = doc()
+        let id = stroke(mut d, tool, pt(50.0, 60.0), pt(120.0, 100.0))
+        assert d.resize(id, Rect.new(10.0, 10.0, 200.0, 150.0))
+        let r = bounds_of(d, id)
+        assert r.is_finite() && r.w > 0.0
+        assert !d.resize(id, Rect.new(0.0, 0.0, -1.0, 4.0))
+        assert !d.resize(77, Rect.new(0.0, 0.0, 1.0, 4.0))
+    }
+}
+
+test "json round trip of each tool" {
+    for tool in layer_tools() {
+        let d = doc()
+        let id = stroke(mut d, tool, pt(50.3, 60.7), pt(120.1, 100.9))
+        assert d.restyle(.Opacity { value: 0.3 })
+        let e = Document.from_json(d.to_json())?
+        assert e.layers().to_vec() == d.layers().to_vec()
+        assert e.draw_ops() == d.draw_ops()
+        assert e.to_json() == d.to_json()
+        assert !e.can_undo()
+        // New ids do not collide.
+        assert stroke(mut e, .Rect, pt(1.0, 1.0), pt(20.0, 20.0)) == id + 1
+    }
+}
+
+test "json keeps document properties and difficult text" {
+    let d = doc()
+    let id = stroke(mut d, .Text, pt(50.0, 60.0), pt(50.0, 60.0))
+    assert d.set_text(id, "a \"quote\"\\\n\ttab 🙂 é")
+    assert d.set_emoji("👩‍💻") == false
+    assert d.set_crop(.Some(Rect.new(10.0, 20.0, 100.0, 90.0)))
+    assert d.set_step_start(4)
+    assert d.set_all_hidden(true)
+    d.set_default(.Highlight, .Color { rgb: 0x123456 })
+    let e = Document.from_json(d.to_json())?
+    assert e.w == 400.0 && e.h == 300.0
+    assert text_of_layer(e.layers()[0]) == "a \"quote\"\\\n\ttab 🙂 é"
+    assert e.crop() == d.crop()
+    assert e.step_start() == 4
+    assert e.all_hidden()
+    assert e.emoji == "👩‍💻"
+    assert e.highlight_color == 0x123456
+}
+
+priv fn load_error(text: str) -> str {
+    match try Document.from_json(text) {
+        .Ok(_) => "none",
+        .Err(e) => match e { .Malformed { .. } => "malformed", .Version { found } => "version $found", .Invalid { what } => what.clone() },
+    }
+}
+
+test "json refuses bad input" {
+    let d = doc()
+    let _ = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    let good = d.to_json()
+    assert load_error(good) == "none"
+    assert load_error("") == "malformed"
+    assert load_error("[]") == "malformed"
+    assert load_error("{\"w\":1}") == "malformed"
+    assert load_error("{\"version\":1}") == "malformed"
+    assert load_error(good.replace("\"version\":1", "\"version\":2")) == "version 2"
+    assert load_error(good[0..good.len() - 5].clone()) == "malformed"
+    assert load_error(good.replace("\"next_id\":2", "\"next_id\":1")) == "id of layer 1"
+    assert load_error(good.replace("\"w\":400", "\"w\":-400")) == "image size"
+}
+
+test "undo history has a limit" {
+    let d = doc()
+    let _ = stroke(mut d, .Rect, pt(10.0, 10.0), pt(60.0, 60.0))
+    for _ in 0..250 { assert d.move_selection(1.0, 0.0) }
+    let n: u64 = 0
+    while d.undo() { n = n + 1 }
+    assert n == 200
+    assert bounds_of(d, 1).x == 60.0
+    while d.redo() { n = n - 1 }
+    assert n == 0
+    assert bounds_of(d, 1).x == 260.0
+}
+
+test "points that are not finite are ignored" {
+    let d = doc()
+    d.begin(.Rect, pt(std.f64.NAN, 1.0), Mods.none(), 4.0)
+    assert !d.is_dragging()
+    d.begin(.Rect, pt(10.0, 10.0), Mods.none(), 4.0)
+    d.drag(pt(50.0, 50.0), Mods.none())
+    assert d.end(pt(std.f64.INFINITY, 1.0), Mods.none()) == GestureResult.Created { id: 1 }
+    assert bounds_of(d, 1) == Rect.new(10.0, 10.0, 40.0, 40.0)
+}

@@ -1,0 +1,85 @@
+namespace editor
+
+/// How the tool bar shows one tool.
+priv struct ToolInfo { tool: annotate.Tool, symbol: str, name: str, key: str, hint: str }
+
+priv const TOOL_COUNT: u64 = 15
+
+/// The tools in bar order. A gap follows the tools at 0, 6, 7, 11 and 13.
+priv fn tool_info(i: u64) -> ToolInfo {
+    match i {
+        0 => ToolInfo { tool: .Select, symbol: "cursorarrow", name: "Select", key: "V", hint: "Click a mark to select it. Drag to move it, or drag an empty area to select more." }
+        1 => ToolInfo { tool: .Arrow, symbol: "arrow.up.right", name: "Arrow", key: "A", hint: "Drag from the tail to the tip. Shift keeps the angle at 45° steps." }
+        2 => ToolInfo { tool: .Line, symbol: "line.diagonal", name: "Line", key: "L", hint: "Drag to draw. Shift keeps the angle at 45° steps." }
+        3 => ToolInfo { tool: .Rect, symbol: "rectangle", name: "Box", key: "R", hint: "Drag to draw. Shift makes a square. Option draws from the center." }
+        4 => ToolInfo { tool: .RoundRect, symbol: "app", name: "Soft box", key: "U", hint: "A box with round corners. Shift makes a square." }
+        5 => ToolInfo { tool: .Ellipse, symbol: "circle", name: "Oval", key: "O", hint: "Drag to draw. Shift makes a circle." }
+        6 => ToolInfo { tool: .Pen, symbol: "scribble", name: "Pen", key: "P", hint: "Draw by hand. Shift draws a straight line." }
+        7 => ToolInfo { tool: .Text, symbol: "textformat", name: "Text", key: "T", hint: "Click to write. Double-click a text to change it. Shift-Return starts a new line." }
+        8 => ToolInfo { tool: .Blur, symbol: "drop.halffull", name: "Blur", key: "B", hint: "Drag over an area to make it soft." }
+        9 => ToolInfo { tool: .Pixelate, symbol: "square.grid.3x3.fill", name: "Pixelate", key: "X", hint: "Drag over an area to show it as large blocks." }
+        10 => ToolInfo { tool: .Highlight, symbol: "highlighter", name: "Highlighter", key: "H", hint: "Drag near a control to snap to its edges. Option turns off the snap." }
+        11 => ToolInfo { tool: .Magnifier, symbol: "plus.magnifyingglass", name: "Loupe", key: "M", hint: "Drag from a detail to the place for its enlarged copy." }
+        12 => ToolInfo { tool: .Step, symbol: "1.circle", name: "Step number", key: "N", hint: "Click to put the next number." }
+        13 => ToolInfo { tool: .Emoji, symbol: "face.smiling", name: "Emoji", key: "E", hint: "Choose one below, then click the picture. Drag a corner to change its size." }
+        _ => ToolInfo { tool: .Crop, symbol: "crop", name: "Crop", key: "C", hint: "Drag the part to keep, then apply. You can change it again later." }
+    }
+}
+
+priv fn info_of(t: annotate.Tool) -> ToolInfo {
+    for i in 0..TOOL_COUNT { let x = tool_info(i); if x.tool == t { return move x } }
+    tool_info(0)
+}
+
+priv fn has_color(t: annotate.Tool) -> bool { !(t is .Select | .Blur | .Pixelate | .Emoji | .Crop) }
+priv fn has_width(t: annotate.Tool) -> bool { !(t is .Select | .Text | .Highlight | .Step | .Emoji | .Crop) }
+priv fn has_opacity(t: annotate.Tool) -> bool { !(t is .Select | .Crop) }
+priv fn has_font(t: annotate.Tool) -> bool { t is .Text | .Step }
+priv fn has_fill(t: annotate.Tool) -> bool { t is .Rect | .RoundRect | .Ellipse }
+
+priv const SWATCHES: [u32; 12] = [
+    0xE5484D, 0xF2784B, 0xF5B83D, 0x4FB06D, 0x2FA6A0, 0x3F8CE8
+    0x7B61D9, 0xD65DB1, 0xFFFFFF, 0xB4B0AA, 0x5A5753, 0x141414
+]
+
+priv const EMOJI: [str; 30] = [
+    "👍", "👎", "👏", "🙏", "👀", "👉"
+    "✅", "❌", "⚠️", "❓", "❗️", "💡"
+    "🔥", "⭐️", "❤️", "🎉", "🚀", "🐛"
+    "🙂", "😂", "😍", "🤔", "😱", "😢"
+    "🔒", "🔑", "📌", "🎯", "⏰", "💬"
+]
+
+/// Reads `#RRGGBB`, `RRGGBB` or the short `RGB` form.
+pub fn parse_hex(text: str) -> Option<u32> {
+    let n: u32 = 0
+    let digits: u64 = 0
+    for c in text.chars() {
+        if c == '#' && digits == 0 { continue }
+        if c == ' ' { continue }
+        let d: u32 = if c >= '0' && c <= '9' { c - '0' }
+            else if c >= 'a' && c <= 'f' { c - 'a' + 10 }
+            else if c >= 'A' && c <= 'F' { c - 'A' + 10 }
+            else { return .None }
+        if digits == 6 { return .None }
+        n = n * 16 + d
+        digits += 1
+    }
+    if digits == 6 { return .Some(n) }
+    if digits != 3 { return .None }
+    let r = n / 256
+    let g = n / 16 % 16
+    let b = n % 16
+    .Some(r * 17 * 65536 + g * 17 * 256 + b * 17)
+}
+
+pub fn hex_text(c: u32) -> str {
+    let out: str = "#"
+    let shift: u32 = 24
+    while shift > 0 {
+        shift -= 4
+        let d = (c / (1u32 << shift)) % 16
+        out.push_byte((if d < 10 { '0' + d } else { 'A' + d - 10 }).to_u8())
+    }
+    out
+}

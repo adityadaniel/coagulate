@@ -1,0 +1,57 @@
+namespace editor
+
+priv fn near(a: f64, b: f64, tol: f64) -> bool { std.f64.abs(a - b) <= tol }
+
+test "view and image points round trip at each zoom and screen scale" {
+    let c = CanvasSize { w: 900.0, h: 600.0 }
+    for scale in [1.0f64, 2.0] {
+        for zoom in [0.05f64, 0.33, 1.0, 2.0, 16.0] {
+            let p = Viewport.of(.Free { zoom, cx: 700.0, cy: 300.0 }, 3000.0, 2000.0, c, scale)
+            assert near(p.k * scale, zoom, 1e-9)
+            let (ix, iy) = p.to_image(123.0, 456.0)
+            let (vx, vy) = p.to_view(ix, iy)
+            assert near(vx, 123.0, 1e-6) && near(vy, 456.0, 1e-6)
+            let (mx, my) = p.to_view(700.0, 300.0)
+            assert near(mx, 450.0, 1.0) && near(my, 300.0, 1.0)
+        }
+    }
+}
+
+test "fit shows a large image, stops at 100 percent and grows a tiny image" {
+    let c = CanvasSize { w: 900.0, h: 600.0 }
+    let big = Viewport.of(.Fit, 6000.0, 4000.0, c, 2.0)
+    let (rx, ry) = big.to_view(6000.0, 4000.0)
+    assert big.ox >= 0.0 && big.oy >= 0.0 && rx <= 900.0 && ry <= 600.0
+    assert near(fit_zoom(600.0, 400.0, c, 2.0), 1.0, 1e-9)
+    assert near(fit_zoom(16.0, 16.0, c, 2.0) / 2.0 * 16.0, 240.0, 1e-6)
+}
+
+test "wheel zoom keeps the point below the pointer" {
+    let c = CanvasSize { w: 900.0, h: 600.0 }
+    let p = Viewport.of(.Free { zoom: 1.0, cx: 1500.0, cy: 1000.0 }, 3000.0, 2000.0, c, 2.0)
+    let before = p.to_image(200.0, 150.0)
+    let q = Viewport.of(zoom_at(p, 1.7, 200.0, 150.0, 3000.0, 2000.0, c, 2.0), 3000.0, 2000.0, c, 2.0)
+    let after = q.to_image(200.0, 150.0)
+    assert near(before.0, after.0, 1.0) && near(before.1, after.1, 1.0)
+    assert near(q.zoom, 1.7, 1e-9)
+}
+
+test "pan follows the fingers and stays on the image" {
+    let c = CanvasSize { w: 900.0, h: 600.0 }
+    let p = Viewport.of(.Free { zoom: 2.0, cx: 1500.0, cy: 1000.0 }, 3000.0, 2000.0, c, 2.0)
+    let .Free { cx, cy, .. } = pan_by(p, 100.0, -40.0, 3000.0, 2000.0, c) else { assert false; return }
+    assert near(cx, 1400.0, 1.0) && near(cy, 1040.0, 1.0)
+    let .Free { cx: ex, cy: ey, .. } = pan_by(p, 1000000.0, 1000000.0, 3000.0, 2000.0, c) else { assert false; return }
+    assert ex == 0.0 && ey == 0.0
+}
+
+test "reduce averages by alpha and keeps the last partial block" {
+    let px: Vec<u8> = [255, 0, 0, 255, 0, 0, 255, 0, 10, 20, 30, 255]
+    let (out, w, h) = reduce(px, 3, Area { x: 0, y: 0, w: 3, h: 1 }, 2)
+    assert w == 2 && h == 1
+    assert out[0] == 255 && out[2] == 0 && out[3] == 128
+    assert out[4] == 10 && out[5] == 20 && out[6] == 30 && out[7] == 255
+    assert reduction_for(1.0, 3000, 2000) == 1
+    assert reduction_for(0.25, 3000, 2000) == 4
+    assert reduction_for(2.0, 20000, 100) == 3
+}

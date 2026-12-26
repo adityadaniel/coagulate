@@ -1,0 +1,138 @@
+namespace editor
+
+/// The size of the canvas area in view points.
+@derive(Copy, Eq, Show)
+pub struct CanvasSize { pub w: f64, pub h: f64 }
+
+/// Where the camera looks. `Fit` follows the window size. `Free` keeps the image point
+/// `(cx, cy)` in the middle of the canvas; `zoom` is screen pixels for each image pixel.
+@derive(Copy, Eq, Show)
+pub enum Camera {
+    Fit
+    Free { zoom: f64, cx: f64, cy: f64 }
+}
+
+/// The mapping between view points in the canvas and image pixels.
+/// `k` is view points for each image pixel; `(ox, oy)` is the image's top-left corner.
+@derive(Copy, Eq, Show)
+pub struct Viewport { pub ox: f64, pub oy: f64, pub k: f64, pub zoom: f64 }
+
+pub const MIN_ZOOM: f64 = 0.02
+pub const MAX_ZOOM: f64 = 32.0
+priv const FIT_MARGIN: f64 = 28.0
+/// `Fit` makes an image smaller than this (in points, on its longest side) larger.
+priv const SMALL_PT: f64 = 240.0
+
+pub fn clamp_zoom(z: f64) -> f64 {
+    if !std.f64.is_finite(z) { return 1.0 }
+    std.num.clamp(z, MIN_ZOOM, MAX_ZOOM)
+}
+
+/// The zoom that shows all of a `w` by `h` image. It stops at 100%, but a very small image grows.
+pub fn fit_zoom(w: f64, h: f64, c: CanvasSize, scale: f64) -> f64 {
+    if w <= 0.0 || h <= 0.0 { return 1.0 }
+    let aw = std.num.max(c.w - FIT_MARGIN * 2.0, 16.0)
+    let ah = std.num.max(c.h - FIT_MARGIN * 2.0, 16.0)
+    let fit = std.num.min(aw / w, ah / h)
+    let small = SMALL_PT / std.num.max(w, h)
+    let cap = std.num.max(1.0 / scale, small)
+    clamp_zoom(std.num.min(fit, cap) * scale)
+}
+
+pub fn Viewport.of(cam: Camera, w: f64, h: f64, c: CanvasSize, scale: f64) -> Viewport {
+    match cam {
+        .Fit => {
+            let zoom = fit_zoom(w, h, c, scale)
+            let k = zoom / scale
+            Viewport { ox: snap((c.w - w * k) / 2.0, scale), oy: snap((c.h - h * k) / 2.0, scale), k, zoom }
+        }
+        .Free { zoom, cx, cy } => {
+            let k = zoom / scale
+            Viewport { ox: snap(c.w / 2.0 - cx * k, scale), oy: snap(c.h / 2.0 - cy * k, scale), k, zoom }
+        }
+    }
+}
+
+/// Rounds to a whole screen pixel, so that 100% shows each image pixel sharp.
+priv fn snap(v: f64, scale: f64) -> f64 { std.f64.round(v * scale) / scale }
+
+pub fn Viewport.to_image(p: Viewport, vx: f64, vy: f64) -> (f64, f64) { ((vx - p.ox) / p.k, (vy - p.oy) / p.k) }
+pub fn Viewport.to_view(p: Viewport, ix: f64, iy: f64) -> (f64, f64) { (ix * p.k + p.ox, iy * p.k + p.oy) }
+
+/// Zooms by `factor` and keeps the image point below `(ax, ay)` in place.
+pub fn zoom_at(p: Viewport, factor: f64, ax: f64, ay: f64, w: f64, h: f64, c: CanvasSize, scale: f64) -> Camera {
+    let zoom = clamp_zoom(p.zoom * factor)
+    let (ix, iy) = p.to_image(ax, ay)
+    let k = zoom / scale
+    keep_near(zoom, ix + (c.w / 2.0 - ax) / k, iy + (c.h / 2.0 - ay) / k, w, h)
+}
+
+/// Moves the picture by `(dx, dy)` view points.
+pub fn pan_by(p: Viewport, dx: f64, dy: f64, w: f64, h: f64, c: CanvasSize) -> Camera {
+    let (cx, cy) = p.to_image(c.w / 2.0 - dx, c.h / 2.0 - dy)
+    keep_near(p.zoom, cx, cy, w, h)
+}
+
+/// The middle of the canvas stays on the image, so the user cannot lose the picture.
+priv fn keep_near(zoom: f64, cx: f64, cy: f64, w: f64, h: f64) -> Camera {
+    .Free { zoom, cx: std.num.clamp(cx, 0.0, std.num.max(w, 0.0)), cy: std.num.clamp(cy, 0.0, std.num.max(h, 0.0)) }
+}
+
+/// Whole-number reduction for the preview texture: the GPU has no mipmaps, and it has a size limit.
+pub fn reduction_for(zoom: f64, w: u64, h: u64) -> u64 {
+    let by_zoom: u64 = if zoom > 0.0 && zoom < 1.0 { std.f64.floor(1.0 / zoom + 0.001).to_u64() } else { 1 }
+    let side = std.num.max(w, h)
+    let by_limit = (side + TEX_LIMIT - 1) / TEX_LIMIT
+    std.num.max(std.num.max(by_zoom, by_limit), 1)
+}
+pub const TEX_LIMIT: u64 = 8192
+
+/// A part of a picture in whole pixels.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: u64, pub y: u64, pub w: u64, pub h: u64 }
+
+/// Averages each `f` by `f` block in `area` of straight-alpha RGBA8 pixels that are `stride` pixels
+/// in each row. Color is weighted by alpha.
+pub fn reduce(rgba: [u8], stride: u64, area: Area, f: u64) -> (Vec<u8>, u64, u64) {
+    let w = area.w
+    let h = area.h
+    let rw = (w + f - 1) / f
+    let rh = (h + f - 1) / f
+    let out = Vec.filled<u8>(rw * rh * 4, 0)
+    // For a large reduction, 4 samples on each axis are sufficient and much faster.
+    let step = std.num.max(f / 4, 1)
+    for y in 0..rh {
+        for x in 0..rw {
+            let r: u64 = 0
+            let g: u64 = 0
+            let b: u64 = 0
+            let a: u64 = 0
+            let n: u64 = 0
+            let yy = y * f
+            let y1 = std.num.min(yy + f, h)
+            while yy < y1 {
+                let xx = x * f
+                let x1 = std.num.min(xx + f, w)
+                while xx < x1 {
+                    let i = ((area.y + yy) * stride + area.x + xx) * 4
+                    let al = rgba[i + 3].to_u64()
+                    r += rgba[i].to_u64() * al
+                    g += rgba[i + 1].to_u64() * al
+                    b += rgba[i + 2].to_u64() * al
+                    a += al
+                    n += 1
+                    xx += step
+                }
+                yy += step
+            }
+            let o = (y * rw + x) * 4
+            if a > 0 {
+                out[o] = ((r + a / 2) / a).to_u8()
+                out[o + 1] = ((g + a / 2) / a).to_u8()
+                out[o + 2] = ((b + a / 2) / a).to_u8()
+                out[o + 3] = ((a + n / 2) / n).to_u8()
+            }
+        }
+    }
+    (move out, rw, rh)
+}

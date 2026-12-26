@@ -1,0 +1,253 @@
+namespace raster
+
+/// Numbers and text for `bs_raster_draw`. The order of the numbers is the same as in the C file.
+priv struct Batch { pub nums: Vec<f64>, pub text: Vec<u8> }
+
+priv fn Batch.add(mut b: Batch, xs: [f64]) { for x in xs { b.nums.push(x) } }
+priv fn Batch.rect(mut b: Batch, r: annotate.Rect) { b.add([r.x, r.y, r.w, r.h]) }
+priv fn Batch.string(mut b: Batch, s: str) {
+    b.add([b.text.len().to_f64(), s.len().to_f64()])
+    b.text.push_str(s)
+}
+priv fn Batch.path(mut b: Batch, code: f64, points: [annotate.Point], width: f64, rgb: u32, opacity: f64) {
+    if points.is_empty() { return }
+    b.add([code, points.len().to_f64(), width, rgb.to_f64(), opacity])
+    for p in points { b.add([p.x, p.y]) }
+}
+priv fn Batch.flush(mut b: Batch, mut px: [u8], w: u64, h: u64) needs { Native } fails { Error } {
+    if b.nums.is_empty() { return }
+    if Native.draw(mut px, w.to_u32(), h.to_u32(), b.nums, b.text) != 0 { fail .Draw }
+    b.nums.clear()
+    b.text.clear()
+}
+
+/// Paints `ops` in order into an opaque or premultiplied buffer.
+priv fn paint(mut px: [u8], w: u64, h: u64, ops: [annotate.DrawOp]) needs { Native } fails { Error } {
+    let b = Batch { nums: [], text: [] }
+    for op in ops {
+        match op {
+            .StrokePath { points, width, color, opacity } => b.path(1.0, points, width, color, opacity)
+            .FillPath { points, color, opacity } => b.path(2.0, points, 0.0, color, opacity)
+            .Arrow { outline, color, opacity } => b.path(2.0, outline, 0.0, color, opacity)
+            .StrokeRect { rect, radius, width, color, opacity } => {
+                b.add([3.0])
+                b.rect(rect)
+                b.add([radius, width, color.to_f64(), opacity])
+            }
+            .FillRect { rect, radius, color, opacity } => {
+                b.add([4.0])
+                b.rect(rect)
+                b.add([radius, 0.0, color.to_f64(), opacity])
+            }
+            .StrokeEllipse { rect, width, color, opacity } => {
+                b.add([5.0])
+                b.rect(rect)
+                b.add([width, color.to_f64(), opacity])
+            }
+            .FillEllipse { rect, color, opacity } => {
+                b.add([6.0])
+                b.rect(rect)
+                b.add([0.0, color.to_f64(), opacity])
+            }
+            .Text { rect, at, text, font_size, line_height, color, background, radius, opacity } => {
+                b.add([7.0])
+                b.rect(rect)
+                b.add([at.x, at.y])
+                b.string(text)
+                let back = if background is .Some(c) { c.to_f64() } else { 0.0 - 1.0 }
+                b.add([font_size, line_height, color.to_f64(), back, radius, opacity])
+            }
+            .Highlight { rect, color, opacity } => {
+                b.add([8.0])
+                b.rect(rect)
+                b.add([color.to_f64(), opacity])
+            }
+            .Step { center, radius, text, font_size, color, text_color, opacity } => {
+                b.add([9.0, center.x, center.y, radius])
+                b.string(text)
+                b.add([font_size, color.to_f64(), text_color.to_f64(), opacity])
+            }
+            .Emoji { rect, text, opacity } => {
+                b.add([10.0])
+                b.rect(rect)
+                b.string(text)
+                b.add([opacity])
+            }
+            // These read the picture so far. Blur and pixelate ignore `opacity`: a half-transparent
+            // cover would show the secret under it.
+            .Blur { rect, radius, .. } => {
+                b.flush(mut px, w, h)?
+                blur_bytes(mut px, w, h, rect, radius, true)
+            }
+            .Pixelate { rect, block, .. } => {
+                b.flush(mut px, w, h)?
+                pixelate_bytes(mut px, w, h, rect, block, true)
+            }
+            .Magnifier { source, source_radius, lens, lens_radius, zoom, width, color, opacity } => {
+                b.flush(mut px, w, h)?
+                lens_bytes(mut px, w, h, source, lens, lens_radius, zoom, opacity)
+                b.add([5.0])
+                b.rect(circle(source, source_radius))
+                b.add([width, color.to_f64(), opacity])
+                b.add([5.0])
+                b.rect(circle(lens, lens_radius))
+                b.add([width, color.to_f64(), opacity])
+            }
+        }
+    }
+    b.flush(mut px, w, h)?
+}
+
+priv fn circle(c: annotate.Point, r: f64) -> annotate.Rect {
+    annotate.Rect { x: c.x - r, y: c.y - r, w: r * 2.0, h: r * 2.0 }
+}
+
+/// The exact export picture: `source` with every operation painted on it.
+pub fn render(source: Image, ops: [annotate.DrawOp]) -> Image needs { Native } fails { Error } {
+    let clear = !source.is_opaque()
+    let px = if clear { premultiplied(source.rgba.view_of()) } else { source.rgba.clone() }
+    paint(mut px, source.w, source.h, ops)?
+    if clear { to_straight(mut px, source.rgba.view_of()) }
+    Image { w: source.w, h: source.h, rgba: px, dpi: source.dpi }
+}
+
+/// The same as `render`, then cut to the crop of the document.
+pub fn render_cropped(source: Image, ops: [annotate.DrawOp], area: Option<annotate.Rect>) -> Image
+    needs { Native } fails { Error } {
+    let full = render(source, ops)?
+    if area is .Some(r) { crop(full, r)? } else { full }
+}
+
+/// The width in pixels of the widest line of `text`, in the font that `render` uses.
+pub fn text_width(text: str, font_size: f64) -> f64 needs { Native } { Native.measure(text, font_size, 0) }
+
+priv fn premultiplied(src: [u8]) -> Vec<u8> {
+    let out = src.to_vec()
+    let i: u64 = 0
+    while i + 4 <= src.len() {
+        let a = src[i + 3].to_u32()
+        if a != 255 { for c in 0..3u64 { out[i + c] = times(src[i + c], a) } }
+        i = i + 4
+    }
+    out
+}
+
+priv fn times(v: u8, a: u32) -> u8 { ((v.to_u32() * a + 127) / 255).to_u8() }
+
+/// Goes back to straight alpha. A pixel that did not change gets its source bytes again, with no rounding.
+priv fn to_straight(mut px: [u8], src: [u8]) {
+    let i: u64 = 0
+    while i + 4 <= px.len() {
+        let a = px[i + 3].to_u32()
+        let sa = src[i + 3].to_u32()
+        let same = a == sa && px[i] == times(src[i], sa) && px[i + 1] == times(src[i + 1], sa) && px[i + 2] == times(src[i + 2], sa)
+        for c in 0..3u64 {
+            if same {
+                px[i + c] = src[i + c]
+            } else if a > 0 && a < 255 {
+                px[i + c] = std.num.min((px[i + c].to_u32() * 255 + a / 2) / a, 255u32).to_u8()
+            }
+        }
+        i = i + 4
+    }
+}
+
+/// A live picture for the editor. It keeps the source and one canvas, and each `draw` repairs only
+/// the rows that operations changed, so a pointer move does not copy the full picture.
+pub struct Preview { priv base: Vec<u8>, priv source: Image, pub image: Image, priv from: u64 = 0, priv to: u64 = 0 }
+
+pub fn Preview.new(move source: Image) -> Preview {
+    let clear = !source.is_opaque()
+    // An empty base means "opaque": the source bytes are the base.
+    let base: Vec<u8> = if clear { premultiplied(source.rgba.view_of()) } else { [] }
+    let image = source.clone()
+    Preview { base, source, image }
+}
+
+/// The picture under the operations.
+pub fn Preview.source(p: Preview) -> view Image { p.source }
+
+/// Paints the operations. After it, `p.image` is equal to `render(source, ops)`.
+pub fn Preview.draw(mut p: Preview, ops: [annotate.DrawOp]) needs { Native } fails { Error } {
+    let row = p.source.w * 4
+    let clear = !p.base.is_empty()
+    // Undo the last paint. Between two paints the canvas is straight alpha, like the source.
+    if p.to > p.from {
+        let a = p.from * row
+        p.image.rgba.copy_from_slice(a, p.source.rgba, a, (p.to - p.from) * row)
+    }
+    let rows = painted_rows(ops, p.source.h)
+    if clear {
+        let a = rows.0 * row
+        p.image.rgba.copy_from_slice(a, p.base, a, (rows.1 - rows.0) * row)
+    }
+    p.from = rows.0
+    p.to = rows.1
+    if rows.1 == rows.0 { return }
+    let w = p.source.w
+    let h = p.source.h
+    paint(mut p.image.rgba, w, h, ops)?
+    if clear {
+        let a = rows.0 * row
+        let b = rows.1 * row
+        to_straight(mut p.image.rgba.slice_mut(a, b), p.source.rgba.view_of()[a..b])
+    }
+}
+
+/// All rows that the operations can change, as `from, to`.
+priv fn painted_rows(ops: [annotate.DrawOp], h: u64) -> (u64, u64) {
+    let lo = h.to_f64()
+    let hi = 0.0
+    for op in ops {
+        let r = op_rows(op)
+        lo = std.f64.min(lo, r.0 - 2.0)
+        hi = std.f64.max(hi, r.1 + 2.0)
+    }
+    let a = std.f64.clamp(std.f64.floor(lo), 0.0, h.to_f64()).to_u64()
+    let b = std.f64.clamp(std.f64.ceil(hi), 0.0, h.to_f64()).to_u64()
+    if b <= a { (0, 0) } else { (a, b) }
+}
+
+priv fn point_rows(points: [annotate.Point], extra: f64) -> (f64, f64) {
+    let lo = std.f64.INFINITY
+    let hi = std.f64.NEG_INFINITY
+    for p in points {
+        lo = std.f64.min(lo, p.y - extra)
+        hi = std.f64.max(hi, p.y + extra)
+    }
+    (lo, hi)
+}
+
+priv fn rect_rows(r: annotate.Rect, extra: f64) -> (f64, f64) {
+    (std.f64.min(r.y, r.y + r.h) - extra, std.f64.max(r.y, r.y + r.h) + extra)
+}
+
+priv fn op_rows(op: annotate.DrawOp) -> (f64, f64) {
+    match op {
+        .StrokePath { points, width, .. } => point_rows(points, width)
+        .FillPath { points, .. } => point_rows(points, 0.0)
+        .Arrow { outline, .. } => point_rows(outline, 0.0)
+        .StrokeRect { rect, width, .. } => rect_rows(rect, width)
+        .FillRect { rect, .. } => rect_rows(rect, 0.0)
+        .StrokeEllipse { rect, width, .. } => rect_rows(rect, width)
+        .FillEllipse { rect, .. } => rect_rows(rect, 0.0)
+        .Text { rect, at, text, font_size, line_height, .. } => {
+            // Tall marks and emoji can leave the line box, so allow one more line on each side.
+            let n = text.split("\n").len().to_f64()
+            let b = rect_rows(rect, 0.0)
+            let more = font_size * 2.0
+            (std.f64.min(b.0, at.y - more), std.f64.max(b.1, at.y + line_height * n + more))
+        }
+        .Blur { rect, .. } => rect_rows(rect, 0.0)
+        .Pixelate { rect, .. } => rect_rows(rect, 0.0)
+        .Highlight { rect, .. } => rect_rows(rect, 0.0)
+        .Magnifier { source, source_radius, lens, lens_radius, width, .. } => {
+            let a = rect_rows(circle(source, source_radius), width)
+            let b = rect_rows(circle(lens, lens_radius), width)
+            (std.f64.min(a.0, b.0), std.f64.max(a.1, b.1))
+        }
+        // The number can be wider than the badge, but not taller than its font.
+        .Step { center, radius, font_size, .. } => rect_rows(circle(center, std.f64.max(radius, font_size)), 0.0)
+        .Emoji { rect, .. } => rect_rows(rect, 0.0)
+    }
+}

@@ -1,0 +1,229 @@
+namespace shell
+
+@std.Json(rename_all: "lowercase") @derive(Copy, Eq, Show, std.Json) pub enum ImageFormat { Png, Jpg }
+
+/// The file extension.
+pub fn ImageFormat.ext(f: ImageFormat) -> str { match f { .Png => "png", .Jpg => "jpg" } }
+
+@derive(Copy, Eq, Show, std.Json) pub struct RecordOptions {
+    pub fps: u64 = 30
+    pub microphone: bool = false
+    pub system_audio: bool = false
+    pub webcam: bool = false
+    pub cursor: bool = true
+    pub halo: bool = false
+    pub clicks: bool = true
+    /// Shows key shortcuts in the video.
+    pub keys: bool = false
+    /// The corner of the camera picture: 0 top left, 1 top right, 2 bottom left, 3 bottom right.
+    pub webcam_corner: u64 = 3
+    pub webcam_round: bool = true
+}
+
+@derive(Copy, Eq, Show, std.Json) pub struct GifOptions {
+    pub fps: u64 = 12
+    pub max_width: u64 = 960
+    pub loop_forever: bool = true
+}
+
+/// Where uploads go. It has no secrets: keep keys and tokens in the macOS Keychain.
+@derive(Eq, Show, std.Json) pub struct UploadConfig {
+    pub enabled: bool = false
+    /// The kind of server: `local`, `http` or `s3`.
+    pub service: str = "local"
+    pub endpoint: str = ""
+    pub bucket: str = ""
+    pub s3_region: str = ""
+    pub path_prefix: str = ""
+    /// The public id of the key. The secret is not here.
+    pub access_key_id: str = ""
+    /// The public address in front of the file name.
+    pub public_url: str = ""
+    pub copy_link: bool = true
+}
+
+@derive(Eq, std.Json) pub struct Settings {
+    pub version: u64 = 1
+    pub hotkeys: Vec<Binding> = default_bindings()
+    /// `~` is the home folder. Use `save_dir` to get the full path.
+    pub save_folder: str = "~/Pictures/Coagulate"
+    pub naming: str = "Coagulate {date} {time}"
+    /// The next value of `{n}`.
+    pub next_number: u64 = 1
+    pub format: ImageFormat = .Png
+    /// 1 to 100.
+    pub jpeg_quality: u64 = 90
+    pub sounds: bool = true
+    pub sound_name: str = "Tink"
+    pub copy_after_capture: bool = true
+    pub save_after_capture: bool = false
+    pub show_quick_panel: bool = true
+    /// Pinned pictures fade while the pointer is away.
+    pub pin_fade: bool = false
+    pub include_cursor: bool = false
+    pub window_shadow: bool = true
+    pub timer_seconds: u64 = 5
+    pub history_limit: u64 = 200
+    pub show_dock_icon: bool = false
+    pub launch_at_login: bool = false
+    pub record: RecordOptions = RecordOptions {}
+    pub gif: GifOptions = GifOptions {}
+    pub upload: UploadConfig = UploadConfig {}
+    /// Fields of a newer version. They stay in the file.
+    @std.Json(omit_empty) pub extra: Vec<Extra> = []
+}
+
+/// Settings, and where a broken file went.
+pub struct LoadedSettings { pub settings: Settings, pub broken_copy: Option<str> = .None }
+
+pub fn Settings.defaults() -> Settings { Settings {} }
+pub fn settings_path(dir: str) -> str { std.path.join(dir, "settings.json") }
+
+/// Puts numbers in their limits, and gives each new command its default shortcut if that is free.
+pub fn Settings.normalize(mut s: Settings) {
+    s.jpeg_quality = std.num.clamp(s.jpeg_quality, 1, 100)
+    s.timer_seconds = std.num.clamp(s.timer_seconds, 1, 60)
+    s.history_limit = std.num.clamp(s.history_limit, 1, 5000)
+    s.next_number = std.num.max(s.next_number, 1)
+    s.record.fps = std.num.clamp(s.record.fps, 1, 120)
+    s.record.webcam_corner = std.num.min(s.record.webcam_corner, 3)
+    s.gif.fps = std.num.clamp(s.gif.fps, 1, 50)
+    s.gif.max_width = std.num.clamp(s.gif.max_width, 64, 7680)
+    if s.naming.trim().is_empty() { s.naming = Settings.defaults().naming }
+    if s.save_folder.trim().is_empty() { s.save_folder = Settings.defaults().save_folder }
+    for b in default_bindings() {
+        let known = s.hotkeys.any { have => have.command == b.command }
+        if known { continue }
+        let taken = s.hotkeys.any { have => shortcut_symbols(have.shortcut) == shortcut_symbols(b.shortcut) }
+        s.hotkeys.push(Binding { command: b.command.clone(), shortcut: if taken { "" } else { b.shortcut.clone() } })
+    }
+}
+
+/// The shortcut text of a command, or an empty text.
+pub fn Settings.shortcut_of(s: Settings, command: str) -> str {
+    for b in s.hotkeys { if b.command == command { return b.shortcut.clone() } }
+    ""
+}
+
+/// Sets the shortcut text of a command in memory.
+pub fn Settings.set_shortcut(mut s: Settings, command: str, shortcut: str) {
+    for b in mut s.hotkeys { if b.command == command { b.shortcut = shortcut.clone(); return } }
+    s.hotkeys.push(Binding { command: command.clone(), shortcut: shortcut.clone() })
+}
+
+/// The full path of the save folder.
+pub fn Settings.save_dir(s: Settings) -> str needs { std.sys.Env } fails { NotFound } { expand_home(s.save_folder)? }
+
+/// The file text.
+pub fn Settings.to_json(s: Settings) -> str {
+    let bare = Settings { extra: [], ..s.clone() }
+    let joined = with_extra(std.json.encode(bare), s.extra)
+    std.json.format_pretty(joined) ?? joined
+}
+
+/// Reads the file text. A missing or wrong field gets its default. Text that is not a JSON object fails.
+pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
+    let _ = std.json.Doc.parse(text)?
+    let c = std.json.Cursor.new(text)
+    let d = Settings.defaults()
+    let known = ["version", "hotkeys", "save_folder", "naming", "next_number", "format", "jpeg_quality", "sounds",
+        "sound_name", "copy_after_capture", "save_after_capture", "show_quick_panel", "pin_fade", "include_cursor", "window_shadow",
+        "timer_seconds", "history_limit", "show_dock_icon", "launch_at_login", "record", "gif", "upload", "extra"]
+    let extra = extra_of(c, known)?
+    let empty = std.json.Cursor.new("{}")
+    let rec = object_or(c, "record", empty)
+    let gif = object_or(c, "gif", empty)
+    let up = object_or(c, "upload", empty)
+    let s = Settings {
+        version: d.version
+        hotkeys: read_bindings(c)
+        save_folder: pick(c, "save_folder", d.save_folder)
+        naming: pick(c, "naming", d.naming)
+        next_number: pick(c, "next_number", d.next_number)
+        format: pick(c, "format", d.format)
+        jpeg_quality: pick(c, "jpeg_quality", d.jpeg_quality)
+        sounds: pick(c, "sounds", d.sounds)
+        sound_name: pick(c, "sound_name", d.sound_name)
+        copy_after_capture: pick(c, "copy_after_capture", d.copy_after_capture)
+        save_after_capture: pick(c, "save_after_capture", d.save_after_capture)
+        show_quick_panel: pick(c, "show_quick_panel", d.show_quick_panel)
+        pin_fade: pick(c, "pin_fade", d.pin_fade)
+        include_cursor: pick(c, "include_cursor", d.include_cursor)
+        window_shadow: pick(c, "window_shadow", d.window_shadow)
+        timer_seconds: pick(c, "timer_seconds", d.timer_seconds)
+        history_limit: pick(c, "history_limit", d.history_limit)
+        show_dock_icon: pick(c, "show_dock_icon", d.show_dock_icon)
+        launch_at_login: pick(c, "launch_at_login", d.launch_at_login)
+        record: RecordOptions {
+            fps: pick(rec, "fps", d.record.fps)
+            microphone: pick(rec, "microphone", d.record.microphone)
+            system_audio: pick(rec, "system_audio", d.record.system_audio)
+            webcam: pick(rec, "webcam", d.record.webcam)
+            cursor: pick(rec, "cursor", d.record.cursor)
+            halo: pick(rec, "halo", d.record.halo)
+            clicks: pick(rec, "clicks", d.record.clicks)
+            keys: pick(rec, "keys", d.record.keys)
+            webcam_corner: pick(rec, "webcam_corner", d.record.webcam_corner)
+            webcam_round: pick(rec, "webcam_round", d.record.webcam_round)
+        }
+        gif: GifOptions {
+            fps: pick(gif, "fps", d.gif.fps)
+            max_width: pick(gif, "max_width", d.gif.max_width)
+            loop_forever: pick(gif, "loop_forever", d.gif.loop_forever)
+        }
+        upload: UploadConfig {
+            enabled: pick(up, "enabled", d.upload.enabled)
+            service: pick(up, "service", d.upload.service)
+            endpoint: pick(up, "endpoint", d.upload.endpoint)
+            bucket: pick(up, "bucket", d.upload.bucket)
+            s3_region: pick(up, "s3_region", d.upload.s3_region)
+            path_prefix: pick(up, "path_prefix", d.upload.path_prefix)
+            access_key_id: pick(up, "access_key_id", d.upload.access_key_id)
+            public_url: pick(up, "public_url", d.upload.public_url)
+            copy_link: pick(up, "copy_link", d.upload.copy_link)
+        }
+        extra
+    }
+    s.normalize()
+    s
+}
+
+fn object_or(c: std.json.Cursor, key: str, fallback: std.json.Cursor) -> std.json.Cursor {
+    let found = c.opt_field(key) ?? .None
+    if found is .Some(v) { if (v.kind() ?? std.json.Kind.Null) == .Object { return v } }
+    fallback
+}
+
+/// Reads the bindings one by one, so that one bad row does not lose the others.
+fn read_bindings(c: std.json.Cursor) -> Vec<Binding> {
+    let out: Vec<Binding> = []
+    let found = c.opt_field("hotkeys") ?? .None
+    let .Some(list) = found else { return default_bindings() }
+    if (list.kind() ?? std.json.Kind.Null) != .Array { return default_bindings() }
+    while true {
+        let row = list.next_elem() ?? .None
+        let .Some(v) = row else { break }
+        if (try v.decode<Binding>()) is .Ok(b) { out.push(b.clone()) }
+    }
+    out
+}
+
+/// Loads `settings.json` from `dir`. No file gives the defaults. A broken file is moved to
+/// `settings.broken-<n>.json` first. A file that cannot be read fails, so it is not overwritten.
+pub fn Settings.load(dir: str) -> LoadedSettings needs { std.sys.Fs } fails { std.sys.IoError } {
+    let path = settings_path(dir)
+    if !std.sys.Fs.exists(path)? { return LoadedSettings { settings: Settings.defaults() } }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    match try Settings.from_json(text) {
+        .Ok(s) => LoadedSettings { settings: s.clone() }
+        .Err(_) => {
+            let kept = keep_broken(path)?
+            LoadedSettings { settings: Settings.defaults(), broken_copy: .Some(kept) }
+        }
+    }
+}
+
+/// Saves `settings.json` in `dir` in one step.
+pub fn Settings.save(s: Settings, dir: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_text(settings_path(dir), s.to_json())?
+}

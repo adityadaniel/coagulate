@@ -1,0 +1,61 @@
+namespace record
+
+test "gif frame times and delays do not drift" {
+    let f = gif_frames(2.0, GifOptions { fps: 15 })?
+    assert f.len() == 30
+    assert f[0] == GifFrame { at: 0.0, delay_cs: 7 }
+    assert f[15].at > 0.999 && f[15].at < 1.001
+    let sum = 0u32
+    for x in f { sum = sum + x.delay_cs }
+    assert sum == 200
+}
+
+test "gif range uses the trim" {
+    let f = gif_frames(10.0, GifOptions { start: 2.0, end: 3.0, fps: 10 })?
+    assert f.len() == 10
+    assert f[0].at == 2.0
+    assert f[9].at < 3.0
+    let late = gif_frames(1.5, GifOptions { start: 1.0, end: 9.0, fps: 10 })?
+    assert late.len() == 5
+}
+
+test "bad gif options fail" {
+    for o in [GifOptions { fps: 0 }, GifOptions { fps: 51 }, GifOptions { max_width: 4 }, GifOptions { loops: 70000 }, GifOptions { start: 5.0 }, GifOptions { start: 0.9, end: 0.5 }] {
+        assert (try gif_frames(1.0, o)).is_err()
+    }
+}
+
+test "options are checked" {
+    check_options(Options { path: "/a.mp4" })?
+    assert (try check_options(Options {})).is_err()
+    assert (try check_options(Options { path: "/a.mov" })).is_err()
+    assert (try check_options(Options { path: "/a.mp4", fps: 0 })).is_err()
+    assert (try check_options(Options { path: "/a.mp4", target: .Area { x: 0.0, y: 0.0, w: 4.0, h: 90.0 } })).is_err()
+    assert (try check_options(Options { path: "/a.mp4", target: .Window { id: 0 } })).is_err()
+    assert (try check_options(Options { path: "/a.mp4", webcam: Webcam { size: 0.9 } })).is_err()
+}
+
+test "options go to text and back" {
+    let o = Options {
+        fps: 60, codec: .Hevc, quality: 85, retina: false, microphone: true, mic_device: "mic=1"
+        webcam: Webcam { on: true, device: "cam 7", corner: .TopLeft, shape: .Rounded, size: 0.3, border: 0.0, border_color: 0x0A1B2C, mirror: false }
+        effects: Effects { halo: true, clicks: true, right_color: 0x00FF7F, ripple_ms: 600, keys: true }
+    }
+    let text = options_text(o)
+    let back = parse_options(text)?
+    assert options_text(back) == text
+    assert back.fps == 60 && back.codec == .Hevc && !back.retina && back.microphone
+    assert back.mic_device == "mic=1" && back.webcam.device == "cam 7"
+    assert back.webcam.corner == .TopLeft && back.webcam.shape == .Rounded && back.webcam.size == 0.3
+    assert back.webcam.border_color == 0x0A1B2C && back.effects.right_color == 0x00FF7F && back.effects.ripple_ms == 600
+    assert parse_options("fps=24\n\n")?.fps == 24
+    assert (try parse_options("fps=fast")).is_err()
+    assert (try parse_options("nothing=1")).is_err()
+    assert (try parse_options("fps")).is_err()
+}
+
+test "device lines" {
+    let d = parse_devices("id1\tDesk camera\nbroken\nid2\tPhone\n")
+    assert d.len() == 2
+    assert d[1].id == "id2" && d[1].name == "Phone"
+}

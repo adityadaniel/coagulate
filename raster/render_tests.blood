@@ -1,0 +1,214 @@
+namespace raster
+
+priv fn pt(x: f64, y: f64) -> annotate.Point { annotate.Point { x, y } }
+priv fn area(x: f64, y: f64, w: f64, h: f64) -> annotate.Rect { annotate.Rect { x, y, w, h } }
+priv fn white(w: u64, h: u64) -> Image { Image.filled(w, h, 0xFFFFFF, 255u8) }
+
+/// How many pixels in an area are not `rgba`.
+priv fn other(img: Image, x0: u64, y0: u64, x1: u64, y1: u64, rgba: u32) -> u64 {
+    let n: u64 = 0
+    for y in y0..y1 { for x in x0..x1 { if img.pixel(x, y) != rgba { n = n + 1 } } }
+    n
+}
+
+test "shapes land on the right pixels" {
+    provide { Native } {
+        let ops: Vec<annotate.DrawOp> = [
+            .FillRect { rect: area(10.0, 10.0, 20.0, 10.0), radius: 0.0, color: 0xFF0000, opacity: 1.0 },
+            .StrokeRect { rect: area(50.0, 10.0, 40.0, 30.0), radius: 0.0, width: 4.0, color: 0x00FF00, opacity: 1.0 },
+            .FillEllipse { rect: area(10.0, 50.0, 40.0, 40.0), color: 0x0000FF, opacity: 0.5 },
+            .StrokeEllipse { rect: area(60.0, 50.0, 40.0, 40.0), width: 4.0, color: 0x123456, opacity: 1.0 },
+            .StrokePath { points: [pt(10.0, 110.0), pt(90.0, 110.0)], width: 6.0, color: 0xABCDEF, opacity: 1.0 },
+            .FillPath { points: [pt(110.0, 10.0), pt(150.0, 10.0), pt(110.0, 50.0)], color: 0x654321, opacity: 1.0 },
+            .StrokePath { points: [pt(130.0, 80.0)], width: 10.0, color: 0x112233, opacity: 1.0 },
+        ]
+        let img = render(white(160, 120), ops)?
+        assert other(img, 10, 10, 30, 20, 0xFF0000FF) == 0
+        assert img.pixel(9, 10) == 0xFFFFFFFF
+        assert img.pixel(10, 9) == 0xFFFFFFFF
+        assert img.pixel(10, 20) == 0xFFFFFFFF
+        // Square corners of the outline.
+        assert img.pixel(48, 8) == 0x00FF00FF
+        assert img.pixel(91, 41) == 0x00FF00FF
+        assert img.pixel(70, 25) == 0xFFFFFFFF
+        assert near_px(img.pixel(30, 70), 0x7F7FFFFF, 2)
+        assert img.pixel(11, 51) == 0xFFFFFFFF
+        assert img.pixel(80, 50) == 0x123456FF
+        assert img.pixel(80, 70) == 0xFFFFFFFF
+        assert other(img, 10, 107, 90, 113, 0xABCDEFFF) == 0
+        assert img.pixel(50, 106) == 0xFFFFFFFF
+        assert img.pixel(115, 15) == 0x654321FF
+        assert img.pixel(145, 45) == 0xFFFFFFFF
+        assert img.pixel(130, 80) == 0x112233FF
+    }
+}
+
+test "one stroke that crosses itself keeps one opacity" {
+    provide { Native } {
+        let path: annotate.DrawOp = .StrokePath {
+            points: [pt(10.0, 30.0), pt(50.0, 30.0), pt(50.0, 10.0), pt(30.0, 10.0), pt(30.0, 50.0)], width: 6.0, color: 0, opacity: 0.5,
+        }
+        let img = render(white(60, 60), [path])?
+        assert img.pixel(30, 30) == img.pixel(20, 30)
+        assert near_px(img.pixel(30, 30), 0x7F7F7FFF, 2)
+    }
+}
+
+test "text is upright, in place and as wide as measured" {
+    provide { Native } {
+        let w = text_width("TTTT", 40.0)
+        assert w > 60.0 && w < 140.0
+        assert std.f64.abs(text_width("TT\nTTTT", 40.0) - w) < 0.01
+        let ops: Vec<annotate.DrawOp> = [.Text {
+            rect: area(10.0, 10.0, w + 20.0, 60.0), at: pt(20.0, 16.0), text: "TTTT", font_size: 40.0, line_height: 48.0,
+            color: 0x000000, background: .Some(0xFFE066), radius: 8.0, opacity: 1.0,
+        }]
+        let img = render(white(220, 100), ops)?
+        // The corner is round, and the box has its colour.
+        assert img.pixel(10, 10) == 0xFFFFFFFF
+        assert img.pixel(14, 40) == 0xFFE066FF
+        // Count ink in each row: the top bar of a T is wider than its stem.
+        let ink = [other(img, 20, y, 20 + w.to_u64(), y + 1, 0xFFE066FF) for y in 12..68]
+        let first = ink.find_index { n => n > 0 } ?? 0
+        assert first > 4 && first < 25
+        assert ink[first + 2] > 2 * ink[first + 20]
+        assert ink[first + 20] > 0
+    }
+}
+
+test "two text lines are one line height apart" {
+    provide { Native } {
+        let ops: Vec<annotate.DrawOp> = [.Text {
+            rect: area(0.0, 0.0, 100.0, 100.0), at: pt(4.0, 0.0), text: "H\nH", font_size: 30.0, line_height: 50.0,
+            color: 0x000000, background: .None, radius: 0.0, opacity: 1.0,
+        }]
+        let img = render(white(100, 100), ops)?
+        let rows = [y for y in 0..100u64 if other(img, 0, y, 100, y + 1, 0xFFFFFFFF) > 0]
+        assert rows.len() > 36
+        assert other(img, 0, rows[0], 100, rows[0] + 1, 0xFFFFFFFF) == other(img, 0, rows[0] + 50, 100, rows[0] + 51, 0xFFFFFFFF)
+        assert rows[rows.len() - 1] - rows[0] > 65
+    }
+}
+
+test "a badge has its number in the center" {
+    provide { Native } {
+        let ops: Vec<annotate.DrawOp> = [.Step { center: pt(40.0, 40.0), radius: 24.0, text: "8", font_size: 26.0, color: 0xE5484D, text_color: 0xFFFFFF, opacity: 1.0 }]
+        let img = render(Image.filled(80, 80, 0x000000, 255u8), ops)?
+        assert img.pixel(40, 20) == 0xE5484DFF
+        assert img.pixel(3, 3) == 0x000000FF
+        let x0: u64 = 80
+        let x1: u64 = 0
+        let y0: u64 = 80
+        let y1: u64 = 0
+        for y in 20..60u64 {
+            for x in 20..60u64 {
+                if img.pixel(x, y) == 0xFFFFFFFF {
+                    x0 = std.num.min(x0, x)
+                    x1 = std.num.max(x1, x + 1)
+                    y0 = std.num.min(y0, y)
+                    y1 = std.num.max(y1, y + 1)
+                }
+            }
+        }
+        assert y1 > y0 + 12
+        assert gap((x0 + x1).to_i32(), 80) <= 3
+        assert gap((y0 + y1).to_i32(), 80) <= 3
+    }
+}
+
+test "an emoji fills its box in colour and is upright" {
+    provide { Native } {
+        // Red circle, then a face: the mouth is in the lower half.
+        let dot: annotate.DrawOp = .Emoji { rect: area(10.0, 10.0, 60.0, 60.0), text: "\u{1F534}", opacity: 1.0 }
+        let img = render(white(80, 80), [dot])?
+        let c = img.pixel(40, 40)
+        assert (c >> 24) > 180 && ((c >> 16) & 255) < 110
+        assert img.pixel(40, 5) == 0xFFFFFFFF
+        assert other(img, 11, 38, 16, 42, 0xFFFFFFFF) > 0
+        assert other(img, 38, 64, 42, 69, 0xFFFFFFFF) > 0
+    }
+}
+
+test "blur and pixelate in a render hide earlier ink, also with low opacity" {
+    provide { Native } {
+        let src = secret(3)
+        for op in [annotate.DrawOp.Blur { rect: LINE, radius: 2.0, opacity: 0.2 }, annotate.DrawOp.Pixelate { rect: LINE, block: 2.0, opacity: 0.2 }] {
+            let img = render(src, [annotate.DrawOp.FillRect { rect: area(100.0, 26.0, 2.0, 8.0), radius: 0.0, color: 0xFF0000, opacity: 1.0 }, op.clone()])?
+            for y in 20..40u64 {
+                for x in 20..220u64 {
+                    assert img.pixel(x, y) != 0x000000FF
+                    assert img.pixel(x, y) != 0xFF0000FF
+                }
+            }
+            assert img.pixel(5, 5) == 0xFFFFFFFF
+        }
+    }
+}
+
+test "highlight and magnifier read the picture so far" {
+    provide { Native } {
+        let ops: Vec<annotate.DrawOp> = [
+            .FillRect { rect: area(20.0, 20.0, 10.0, 10.0), radius: 0.0, color: 0x0000FF, opacity: 1.0 },
+            .Highlight { rect: area(0.0, 60.0, 40.0, 20.0), color: 0xFFFF00, opacity: 1.0 },
+            .Magnifier { source: pt(25.0, 25.0), source_radius: 10.0, lens: pt(120.0, 80.0), lens_radius: 40.0, zoom: 4.0, width: 2.0, color: 0xE5484D, opacity: 1.0 },
+        ]
+        let img = render(white(200, 140), ops)?
+        assert img.pixel(10, 70) == 0xFFFF00FF
+        assert other(img, 104, 64, 136, 96, 0x0000FFFF) == 0
+        assert img.pixel(145, 80) == 0xFFFFFFFF
+        assert near_px(img.pixel(120, 40), 0xE5484DFF, 40)
+    }
+}
+
+test "crop applies after all operations, and transparent pixels stay exact" {
+    provide { Native } {
+        let op: annotate.DrawOp = .FillRect { rect: area(10.0, 10.0, 10.0, 10.0), radius: 0.0, color: 0xFF0000, opacity: 1.0 }
+        let img = render_cropped(white(60, 60), [op.clone()], .Some(area(5.0, 5.0, 20.0, 18.0)))?
+        assert (img.w, img.h) == (20, 18)
+        assert img.pixel(5, 5) == 0xFF0000FF
+        assert img.pixel(4, 5) == 0xFFFFFFFF
+        let soft = pattern(40, 40)
+        for i in 0..1600u64 { soft.rgba[i * 4 + 3] = (i % 251).to_u8() }
+        let out = render(soft, [op])?
+        assert out.pixel(15, 15) == 0xFF0000FF
+        for y in 0..40u64 { for x in 0..10u64 { assert out.pixel(x, y) == soft.pixel(x, y) } }
+    }
+}
+
+test "the preview is equal to a full render after each change" {
+    provide { Native } {
+        for clear in [false, true] {
+            let src = pattern(200, 160)
+            if clear { for i in 0..200 * 160u64 { src.rgba[i * 4 + 3] = (i % 256).to_u8() } }
+            let p = Preview.new(src.clone())
+            for step in 0..6u64 {
+                let y = 10.0 + step.to_f64() * 20.0
+                let ops: Vec<annotate.DrawOp> = [
+                    .StrokePath { points: [pt(20.0, y), pt(150.0, 150.0 - y)], width: 9.0, color: 0xFF8800, opacity: 0.7 },
+                    .Blur { rect: area(60.0, y, 60.0, 20.0), radius: 8.0, opacity: 1.0 },
+                    .Text { rect: area(10.0, y, 80.0, 30.0), at: pt(10.0, y), text: "Ågj", font_size: 24.0, line_height: 29.0, color: 0x0044FF, background: .None, radius: 0.0, opacity: 1.0 },
+                    .Magnifier { source: pt(100.0, y), source_radius: 10.0, lens: pt(150.0, 80.0), lens_radius: 20.0, zoom: 2.0, width: 2.0, color: 0, opacity: 1.0 },
+                ]
+                if step == 4 { ops.clear() }
+                p.draw(ops)?
+                assert worst(p.image, render(src, ops)?) == 0
+            }
+        }
+    }
+}
+
+test "a faded badge and faded text blend as one piece" {
+    provide { Native } {
+        let ops: Vec<annotate.DrawOp> = [
+            .Step { center: pt(40.0, 40.0), radius: 24.0, text: "1", font_size: 26.0, color: 0x000000, text_color: 0xFF0000, opacity: 0.5 },
+            .Text { rect: area(80.0, 10.0, 90.0, 60.0), at: pt(90.0, 16.0), text: "HH", font_size: 40.0, line_height: 48.0, color: 0xFF0000, background: .Some(0x000000), radius: 0.0, opacity: 0.5 },
+        ]
+        let img = render(white(200, 80), ops)?
+        assert near_px(img.pixel(40, 20), 0x7F7F7FFF, 2)
+        assert near_px(img.pixel(82, 40), 0x7F7F7FFF, 2)
+        // Full ink is half red over white, with no black from the part under it.
+        let red: u64 = 0
+        for y in 0..80u64 { for x in 0..200u64 { if near_px(img.pixel(x, y), 0xFF7F7FFF, 3) { red = red + 1 } } }
+        assert red > 100
+    }
+}

@@ -1,0 +1,53 @@
+namespace record
+
+priv fn near(a: f64, b: f64) -> bool { a - b < 0.0001 && b - a < 0.0001 }
+
+test "pauses leave no gap in video time" {
+    provide { Layout } {
+        let pauses: Vec<f64> = [12.0, 15.0, 16.0, 17.5]
+        assert near(Layout.video_time(11.0, 10.0, pauses), 1.0)
+        assert near(Layout.video_time(13.0, 10.0, pauses), 2.0)
+        assert near(Layout.video_time(15.0, 10.0, pauses), 2.0)
+        assert near(Layout.video_time(18.0, 10.0, pauses), 3.5)
+        assert near(Layout.video_time(9.0, 10.0, pauses), 0.0)
+        assert Layout.in_pause(14.9, pauses) == 1 && Layout.in_pause(15.0, pauses) == 0
+    }
+}
+
+test "camera rectangle follows corner, shape and size" {
+    provide { Layout } {
+        let r: Vec<f64> = Vec.filled(4, 0.0)
+        Layout.cam_rect(1000.0, 500.0, 2.0, raw_options(Options { webcam: Webcam { size: 0.2, margin: 10.0 } }), mut r)
+        assert r[0] == 880.0 && r[1] == 380.0 && r[2] == 100.0 && r[3] == 100.0
+        Layout.cam_rect(1000.0, 500.0, 1.0, raw_options(Options { webcam: Webcam { size: 0.3, margin: 10.0, corner: .TopLeft, shape: .Rounded } }), mut r)
+        assert r[0] == 10.0 && r[1] == 10.0 && r[2] == 200.0 && r[3] == 150.0
+        assert Layout.nearest_corner(900.0, 20.0, 1000.0, 500.0) == 1
+        assert Layout.nearest_corner(20.0, 400.0, 1000.0, 500.0) == 2
+    }
+}
+
+test "ripple grows and fades" {
+    provide { Layout } {
+        let a: Vec<f64> = Vec.filled(2, 0.0)
+        let b: Vec<f64> = Vec.filled(2, 0.0)
+        Layout.ripple(50.0, 400.0, 40.0, mut a)
+        Layout.ripple(300.0, 400.0, 40.0, mut b)
+        assert a[0] > 10.0 && b[0] > a[0] && b[0] <= 40.0
+        assert a[1] > b[1] && b[1] > 0.0
+        Layout.ripple(400.0, 400.0, 40.0, mut b)
+        assert b[0] == 0.0 && b[1] == 0.0
+    }
+}
+
+test "video size is even and in the encoder limits" {
+    provide { Layout } {
+        let r: Vec<f64> = Vec.filled(2, 0.0)
+        Layout.fit(641.0, 481.0, 0, mut r)
+        assert r[0] == 640.0 && r[1] == 480.0
+        Layout.fit(6016.0, 3384.0, 0, mut r)
+        assert r[0] <= 4096.0 && r[1] <= 2304.0 && r[0] >= 4090.0
+        Layout.fit(6016.0, 3384.0, 1, mut r)
+        assert r[0] == 6016.0 && r[1] == 3384.0
+        assert Layout.bitrate(1920.0, 1080.0, 30, 0, 70) > Layout.bitrate(1920.0, 1080.0, 30, 0, 30)
+    }
+}

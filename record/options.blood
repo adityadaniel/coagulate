@@ -1,0 +1,130 @@
+namespace record
+
+/// What to record. A display id of 0 is the main display. An area is in global points, top-left origin.
+@derive(Copy, Eq, Show) pub enum Target {
+    Display { id: u32 }
+    Window { id: u32 }
+    Area { x: f64, y: f64, w: f64, h: f64 }
+}
+
+@derive(Copy, Eq, Show) pub enum Codec { H264, Hevc }
+@derive(Copy, Eq, Show) pub enum Corner { TopLeft, TopRight, BottomLeft, BottomRight }
+@derive(Copy, Eq, Show) pub enum CamShape { Circle, Rounded }
+
+/// The camera picture on top of the video.
+pub struct Webcam {
+    pub on: bool = false
+    /// A device id from `cameras()`. Empty is the system default.
+    pub device: str = ""
+    pub corner: Corner = .BottomRight
+    pub shape: CamShape = .Circle
+    /// Height as a part of the short side of the video, 0.05 to 0.8.
+    pub size: f64 = 0.24
+    /// Distance from the video edges, in points.
+    pub margin: f64 = 20.0
+    /// Border width in points. 0 is no border.
+    pub border: f64 = 3.0
+    pub border_color: u32 = 0xFFFFFF
+    pub mirror: bool = true
+    /// Shows a live picture on the screen at the place where the video has it.
+    pub preview: bool = true
+}
+
+/// Pointer and click effects drawn into the video. Colors are 0xRRGGBB, sizes are points.
+@derive(Copy) pub struct Effects {
+    pub halo: bool = false
+    pub halo_color: u32 = 0xFFC83D
+    pub halo_radius: f64 = 26.0
+    pub clicks: bool = false
+    pub left_color: u32 = 0x2F9BFF
+    pub right_color: u32 = 0xFF5A7A
+    pub ripple_radius: f64 = 38.0
+    pub ripple_ms: u32 = 450
+    /// Shows key shortcuts (with Command, Control or Option) at the bottom of the video.
+    pub keys: bool = false
+}
+
+pub struct Options {
+    /// The new `.mp4` file. It must not exist.
+    pub path: str = ""
+    pub target: Target = .Display { id: 0 }
+    pub fps: u32 = 30
+    pub codec: Codec = .H264
+    /// Encoder quality, 1 to 100.
+    pub quality: u32 = 70
+    /// Records all the pixels of a Retina display. Off gives one pixel for each point.
+    pub retina: bool = true
+    pub cursor: bool = true
+    pub system_audio: bool = false
+    pub microphone: bool = false
+    /// A device id from `microphones()`. Empty is the system default.
+    pub mic_device: str = ""
+    /// Leaves all windows of this app out of a display or area video. The controls are always left out.
+    pub hide_app: bool = false
+    /// Shows the small window with the time, pause and stop.
+    pub controls: bool = true
+    pub webcam: Webcam = Webcam {}
+    pub effects: Effects = Effects {}
+}
+
+/// GIF settings. Times are seconds. An `end` of 0 is the end of the video. `loops` is how often it plays; 0 never stops.
+@derive(Copy, Eq, Show) pub struct GifOptions {
+    pub start: f64 = 0.0
+    pub end: f64 = 0.0
+    pub fps: u32 = 15
+    pub max_width: u32 = 960
+    pub loops: u32 = 0
+}
+
+@derive(Show) pub struct RecordError { pub message: str }
+
+/// Refuses values that the recorder cannot use.
+pub fn check_options(o: Options) -> () fails { RecordError } {
+    if o.path.is_empty() { fail RecordError { message: "The recording needs a file path" } }
+    if !o.path.ends_with(".mp4") { fail RecordError { message: "The recording file must end in .mp4" } }
+    if o.fps < 1 || o.fps > 120 { fail RecordError { message: "The frame rate must be 1 to 120" } }
+    if o.quality < 1 || o.quality > 100 { fail RecordError { message: "The quality must be 1 to 100" } }
+    if o.target is .Area { w, h, .. } {
+        if !(w >= 16.0 && h >= 16.0) { fail RecordError { message: "The area must be at least 16 by 16 points" } }
+    }
+    if o.target is .Window { id } {
+        if id == 0 { fail RecordError { message: "The window id is not valid" } }
+    }
+    check_webcam(o.webcam)?
+    if !(o.effects.halo_radius > 0.0 && o.effects.ripple_radius > 0.0) || o.effects.ripple_ms == 0 {
+        fail RecordError { message: "Effect sizes and times must be more than 0" }
+    }
+}
+
+pub fn check_webcam(w: Webcam) -> () fails { RecordError } {
+    if !(w.size >= 0.05 && w.size <= 0.8) { fail RecordError { message: "The camera size must be 0.05 to 0.8" } }
+    if !(w.margin >= 0.0 && w.border >= 0.0) { fail RecordError { message: "The camera margin and border cannot be negative" } }
+}
+
+/// One frame of a GIF: when to read the video, and how long to show the picture.
+@derive(Copy, Eq, Show) pub struct GifFrame { pub at: f64, pub delay_cs: u32 }
+
+/// Selects the frames for a GIF. The delays follow the frame rate with no drift in the sum.
+pub fn gif_frames(duration: f64, o: GifOptions) -> Vec<GifFrame> fails { RecordError } {
+    if o.fps < 1 || o.fps > 50 { fail RecordError { message: "The GIF frame rate must be 1 to 50" } }
+    if o.max_width < 16 { fail RecordError { message: "The GIF width must be at least 16" } }
+    if o.loops > 65535 { fail RecordError { message: "The loop count must be 0 to 65535" } }
+    let range = trim_range(duration, o.start, o.end)?
+    let fps = o.fps.to_f64()
+    let count = std.num.max(((range.1 - range.0) * fps + 0.001).to_u64(), 1u64)
+    let out: Vec<GifFrame> = Vec.with_capacity(count)
+    for i in 0..count {
+        let from = (i.to_f64() * 100.0 / fps + 0.5).to_u64()
+        let to = ((i + 1).to_f64() * 100.0 / fps + 0.5).to_u64()
+        out.push(GifFrame { at: range.0 + i.to_f64() / fps, delay_cs: (to - from).to_u32() })
+    }
+    out
+}
+
+/// Limits a trim to the video. Fails when nothing is left.
+pub fn trim_range(duration: f64, start: f64, end: f64) -> (f64, f64) fails { RecordError } {
+    let last = if end > 0.0 && end < duration { end } else { duration }
+    let first = if start > 0.0 { start } else { 0.0 }
+    if !(last - first >= 0.01) { fail RecordError { message: "The trim range is empty" } }
+    (first, last)
+}

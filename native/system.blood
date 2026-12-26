@@ -1,0 +1,14 @@
+namespace native
+
+/// Display and permission queries, backed by `csrc/bs_system.m`.
+pub extern service System {
+    fn display_count() -> i32 = "bs_display_count";
+    fn screen_access() -> i32 = "bs_screen_access";
+    fn request_screen_access() -> i32 = "bs_request_screen_access";
+    /// Opens the app again after this process ends. 0 when that is not possible.
+    fn relaunch() -> i32 = "bs_relaunch";
+}
+
+test "display query answers" {
+    provide { System } { assert System.display_count() >= 0 }
+}

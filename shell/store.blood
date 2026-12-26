@@ -1,0 +1,64 @@
+namespace shell
+
+/// `~/Library/Application Support/Coagulate`. Fails when `HOME` is not set.
+pub fn support_dir() -> str needs { std.sys.Env } fails { NotFound } {
+    std.path.join(std.os.env("HOME")?, "Library/Application Support/Coagulate")
+}
+
+/// Changes a `~` at the start of a path to the home folder.
+pub fn expand_home(path: str) -> str needs { std.sys.Env } fails { NotFound } {
+    if path == "~" { return std.os.env("HOME")? }
+    if path.starts_with("~/") { return std.path.join(std.os.env("HOME")?, path[2..path.len()].clone()) }
+    path.clone()
+}
+
+/// Writes a private file (mode 0600) with a temporary file and a rename.
+fn save_text(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(std.path.parent(path) ?? ".")?
+    let f = std.sys.AtomicFile.create(path, 384)?
+    match try f.write_all(text) {
+        .Ok(_) => f.commit()?
+        .Err(e) => { f.abort(); fail e.clone() }
+    }
+}
+
+/// Moves a broken file to a free name such as `settings.broken-1.json` and returns that name.
+fn keep_broken(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let stem = if path.ends_with(".json") { path[0..path.len() - 5].clone() } else { path.clone() }
+    let n = 1u64
+    while std.sys.Fs.exists("${stem}.broken-${n}.json")? { n += 1 }
+    let to = "${stem}.broken-${n}.json"
+    std.sys.Fs.rename(path, to)?
+    to
+}
+
+/// One field of a JSON object, or `fallback` when it is missing or has a wrong type.
+fn pick<T: std.Json + std.Clone>(c: std.json.Cursor, key: str, fallback: T) -> T {
+    let found = c.opt_field(key) ?? .None
+    if found is .Some(v) { return v.decode<T>() ?? fallback.clone() }
+    fallback.clone()
+}
+
+/// Joins the objects `{"a":1}` and the raw fields of a newer version that we do not know.
+fn with_extra(json: str, extra: [Extra]) -> str {
+    let out = json[0..json.len() - 1].clone()
+    for e in extra { out.push(","); out.push(std.json.encode(e.key)); out.push(":"); out.push(e.raw) }
+    out.push("}")
+    out
+}
+
+/// A field that this version does not know. It is written back without a change.
+@derive(Eq, std.Json) pub struct Extra { pub key: str, pub raw: str }
+
+fn extra_of(c: std.json.Cursor, known: [str]) -> Vec<Extra> fails { std.json.Bad } {
+    let out: Vec<Extra> = []
+    let walk = c
+    while true {
+        let .Some(f) = walk.next_field()? else { break }
+        let key = f.key_str()?
+        let is_known = false
+        for name in known { if name == key { is_known = true } }
+        if !is_known { out.push(Extra { key, raw: std.text.from_utf8_lossy(f.value.raw()?) }) }
+    }
+    out
+}

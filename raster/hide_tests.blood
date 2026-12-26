@@ -1,0 +1,93 @@
+namespace raster
+
+/// Random dark marks on white: 12 pixels high, like one line of text.
+priv fn secret(seed: u64) -> Image {
+    let img = Image.filled(240, 60, 0xFFFFFF, 255u8)
+    let s = seed + 1
+    let x: u64 = 22
+    while x < 215 {
+        let w = 1 + roll(mut s, 4)
+        paint_box(mut img, x, 24 + roll(mut s, 6), w, 4 + roll(mut s, 9), 0x000000)
+        x = x + w + 2 + roll(mut s, 3)
+    }
+    img
+}
+
+priv const LINE: annotate.Rect = annotate.Rect { x: 20.0, y: 20.0, w: 200.0, h: 20.0 }
+
+/// The largest brightness step between neighbour pixels in the inside of `LINE`.
+priv fn sharpest(img: Image) -> i32 {
+    let top: i32 = 0
+    for y in 20..40u64 {
+        for x in 21..220u64 {
+            top = std.num.max(top, gap(img.rgba[(y * 240 + x) * 4].to_i32(), img.rgba[(y * 240 + x - 1) * 4].to_i32()))
+        }
+    }
+    top
+}
+
+test "blur leaves no text, also when a weak radius is asked" (seed: u64) {
+    let src = secret(seed)
+    let img = src.clone()
+    assert sharpest(img) == 255
+    blur_rect(mut img, LINE, 1.0)
+    assert sharpest(img) <= 24
+    let kept: u64 = 0
+    for y in 0..60u64 {
+        for x in 0..240u64 {
+            let inside = x >= 20 && x < 220 && y >= 20 && y < 40
+            if !inside { assert img.pixel(x, y) == src.pixel(x, y) }
+            // Black ink must be gone everywhere, the border too.
+            if inside && img.pixel(x, y) == 0x000000FF { kept = kept + 1 }
+        }
+    }
+    assert kept == 0
+}
+
+test "pixelate gives large flat blocks" (seed: u64) {
+    let img = secret(seed)
+    pixelate_rect(mut img, LINE, 2.0)
+    // 200 x 20 with blocks of 8 or more pixels: at most 25 x 2 values.
+    let runs: u64 = 0
+    for y in 20..40u64 {
+        for x in 21..220u64 { if img.pixel(x, y) != img.pixel(x - 1, y) { runs = runs + 1 } }
+    }
+    assert runs <= 24 * 20
+    for x in 20..220u64 { for y in 21..30u64 { assert img.pixel(x, y) == img.pixel(x, 20) } }
+}
+
+test "different secrets with the same averages look the same" {
+    // The two pictures differ only in the order of columns in each block.
+    let a = Image.filled(64, 64, 0xFFFFFF, 255u8)
+    let b = Image.filled(64, 64, 0xFFFFFF, 255u8)
+    for i in 0..4u64 {
+        paint_box(mut a, i * 16 + 2, 0, 3, 64, 0)
+        paint_box(mut b, i * 16 + 11, 0, 3, 64, 0)
+    }
+    let all = annotate.Rect { x: 0.0, y: 0.0, w: 64.0, h: 64.0 }
+    pixelate_rect(mut a, all, 16.0)
+    pixelate_rect(mut b, all, 16.0)
+    assert (a.w, a.h) == (b.w, b.h)
+    // The minimum block for this size is larger than 16, so the values can differ only by the mix.
+    let flat: u64 = 0
+    for x in 1..64u64 { if a.pixel(x, 5) != a.pixel(x - 1, 5) { flat = flat + 1 } }
+    assert flat <= 3
+}
+
+test "an area on the border of the picture is safe" {
+    let img = pattern(40, 30)
+    blur_rect(mut img, annotate.Rect { x: 0.0 - 10.0, y: 25.0, w: 100.0, h: 50.0 }, 6.0)
+    pixelate_rect(mut img, annotate.Rect { x: 38.5, y: 0.0, w: 1.0, h: 1.0 }, 6.0)
+    blur_rect(mut img, annotate.Rect { x: 90.0, y: 90.0, w: 10.0, h: 10.0 }, 6.0)
+    assert img.pixel(10, 10) == pattern(40, 30).pixel(10, 10)
+    assert img.pixel(10, 27) != pattern(40, 30).pixel(10, 27)
+}
+
+test "a flat area keeps its colour, and alpha stays" {
+    let img = Image.filled(80, 80, 0x6496C8, 255u8)
+    blur_rect(mut img, annotate.Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 }, 9.0)
+    assert near_px(img.pixel(30, 30), 0x6496C8FF, 1)
+    let half = Image.filled(80, 80, 0x6496C8, 128u8)
+    blur_rect(mut half, annotate.Rect { x: 10.0, y: 10.0, w: 50.0, h: 50.0 }, 9.0)
+    assert near_px(half.pixel(30, 30), 0x6496C880, 4)
+}

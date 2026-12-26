@@ -1,0 +1,259 @@
+namespace shell
+
+@std.Json(rename_all: "lowercase") @derive(Copy, Eq, Show, std.Json) pub enum MediaKind { Image, Video, Gif }
+
+/// One capture.
+@derive(Eq, std.Json) pub struct Entry {
+    /// `History.add` sets it when it is empty.
+    pub id: str = ""
+    pub path: str = ""
+    pub kind: MediaKind = .Image
+    pub mode: str = ""
+    pub app: str = ""
+    /// Milliseconds after 1970 (UTC).
+    pub time_ms: i64 = 0
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// Milliseconds, for a video or a GIF.
+    pub duration_ms: u64 = 0
+    pub ocr: str = ""
+    pub link: str = ""
+    pub tags: Vec<str> = []
+    /// A small PNG picture. It can be empty.
+    pub thumb: str = ""
+}
+
+/// All captures, newest first. `dir` has `history.json`, `captures/` and `thumbs/`.
+pub struct History {
+    priv dir: str
+    priv entries: Vec<Entry>
+    priv next: u64
+    /// Where a broken index went, if there was one.
+    pub broken_copy: Option<str> = .None
+}
+
+@derive(Copy, Eq, Show) pub enum KindFilter { All, Only { kind: MediaKind } }
+
+pub fn history_path(dir: str) -> str { std.path.join(dir, "history.json") }
+
+/// The folder for files that belong to the history. Only files in it are ours to delete.
+pub fn History.captures_dir(h: History) -> str { std.path.join(h.dir, "captures") }
+pub fn History.thumbs_dir(h: History) -> str { std.path.join(h.dir, "thumbs") }
+
+/// The place for the thumbnail of an entry.
+pub fn History.thumb_path(h: History, id: str) -> str { std.path.join(h.thumbs_dir(), "${safe_name(id)}.png") }
+
+pub fn History.len(h: History) -> u64 { h.entries.len() }
+pub fn History.all(h: History) -> [Entry] { h.entries }
+pub fn History.get(h: History, id: str) -> Option<Entry> { h.entries.find { e => e.id == id } }
+
+/// Reads the index in `dir`. A broken index is kept as `history.broken-<n>.json`, and the rows
+/// that are still good are used. A row without a file stays: see `is_missing`.
+pub fn History.load(dir: str) -> History needs { std.sys.Fs } fails { std.sys.IoError } {
+    let h = History { dir: dir.clone(), entries: [], next: 1 }
+    let path = history_path(dir)
+    if !std.sys.Fs.exists(path)? { return h }
+    let text = std.text.from_utf8_lossy(std.sys.Fs.read(path)?)
+    let read = read_index(text)
+    h.next = read.next
+    h.entries = read.entries.clone()
+    for e in h.entries { h.next = std.num.max(h.next, (std.num.parse_u64(e.id) ?? 0) + 1) }
+    h.entries.sort_by { (a: Entry, b: Entry) -> Ordering => newer(a, b) }
+    if read.broken {
+        h.broken_copy = .Some(keep_broken(path)?)
+        h.save()?
+    }
+    h
+}
+
+struct Index { entries: Vec<Entry>, next: u64, broken: bool }
+
+fn read_index(text: str) -> Index {
+    let out = Index { entries: [], next: 1, broken: (try std.json.Doc.parse(text)).is_err() }
+    let c = std.json.Cursor.new(text)
+    let at = text.find("\"entries\"") ?? text.len()
+    if !out.broken {
+        out.next = pick(c, "next", 1u64)
+        let found = c.opt_field("entries") ?? .None
+        let .Some(list) = found else { out.broken = true; return out }
+        read_rows(list, mut out)
+        return out
+    }
+    let open = text.find_from("[", at) ?? text.len()
+    if open < text.len() { read_rows(std.json.Cursor.new(text[open..text.len()]), mut out) }
+    out
+}
+
+/// Reads rows until the text ends or is not JSON. A row that is not good sets `broken`.
+fn read_rows(list: std.json.Cursor, mut out: Index) {
+    let walk = list
+    while true {
+        match try walk.next_elem() {
+            .Err(_) => { out.broken = true; return }
+            .Ok(.None) => return
+            .Ok(.Some(row)) => match try read_entry(row) {
+                .Ok(e) => {
+                    let twice = out.entries.any { have => have.id == e.id }
+                    if e.path.is_empty() || twice { out.broken = true } else { out.entries.push(e.clone()) }
+                }
+                .Err(_) => out.broken = true
+            }
+        }
+    }
+}
+
+fn read_entry(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
+    let d = Entry {}
+    Entry {
+        id: c.field("id")?.as_str()?
+        path: c.field("path")?.as_str()?
+        kind: pick(c, "kind", d.kind)
+        mode: pick(c, "mode", d.mode)
+        app: pick(c, "app", d.app)
+        time_ms: pick(c, "time_ms", d.time_ms)
+        w: pick(c, "w", d.w)
+        h: pick(c, "h", d.h)
+        duration_ms: pick(c, "duration_ms", d.duration_ms)
+        ocr: pick(c, "ocr", d.ocr)
+        link: pick(c, "link", d.link)
+        tags: pick(c, "tags", d.tags)
+        thumb: pick(c, "thumb", d.thumb)
+    }
+}
+
+@derive(std.Json) struct IndexFile { version: u64, next: u64, entries: Vec<Entry> }
+
+/// Writes the index in one step. `add`, `remove` and `update` call it.
+pub fn History.save(h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    save_text(history_path(h.dir), std.json.encode(IndexFile { version: 1, next: h.next, entries: h.entries.clone() }))?
+}
+
+/// Saves the index. When that fails, the list in memory goes back to `before`.
+priv fn History.save_or(mut h: History, move before: Vec<Entry>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if (try h.save()) is .Err(err) { h.entries = move before; fail err.clone() }
+}
+
+/// Newest first. For the same time, the entry with the higher number is first.
+fn newer(a: Entry, b: Entry) -> Ordering {
+    if a.time_ms != b.time_ms { return b.time_ms.cmp(a.time_ms) }
+    (std.num.parse_u64(b.id) ?? 0).cmp(std.num.parse_u64(a.id) ?? 0)
+}
+
+/// Adds an entry, saves the index and returns the id. Set `time_ms` first: see `now_ms`.
+pub fn History.add(mut h: History, move e: Entry) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    if e.id.is_empty() || h.get(e.id).is_some() { e.id = "${h.next}"; h.next += 1 }
+    let id = e.id.clone()
+    let before = h.entries.clone()
+    h.entries.push(move e)
+    h.entries.sort_by { (a: Entry, b: Entry) -> Ordering => newer(a, b) }
+    h.save_or(move before)?
+    id
+}
+
+pub fn now_ms() -> i64 needs { std.sys.Clock } { std.time.wall_ns() / 1000000 }
+
+/// Changes one entry and saves. The change must not touch `id`. Returns false when the id is not known.
+pub fn History.update(mut h: History, move e: Entry) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let id = e.id.clone()
+    let .Some(at) = h.entries.find_index { have => have.id == id } else { return false }
+    let before = h.entries.clone()
+    h.entries[at] = move e
+    h.save_or(move before)?
+    true
+}
+
+pub fn History.set_ocr(mut h: History, id: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(e) = h.get(id) else { return false }
+    h.update(Entry { ocr: text.clone(), ..e })?
+}
+pub fn History.set_link(mut h: History, id: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(e) = h.get(id) else { return false }
+    h.update(Entry { link: link.clone(), ..e })?
+}
+pub fn History.set_tags(mut h: History, id: str, move tags: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(e) = h.get(id) else { return false }
+    h.update(Entry { tags, ..e })?
+}
+pub fn History.set_thumb(mut h: History, id: str, path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(e) = h.get(id) else { return false }
+    h.update(Entry { thumb: path.clone(), ..e })?
+}
+
+/// True when the file of the entry is gone.
+pub fn is_missing(e: Entry) -> bool needs { std.sys.Fs } { !(std.sys.Fs.exists(e.path) ?? false) }
+
+/// What `remove` did with the file.
+@derive(Copy, Eq, Show) pub enum Removed { NotKnown, EntryOnly, FileToo, FileNotOurs }
+
+/// Removes an entry and its thumbnail. With `delete_file`, it also deletes the file, but only a
+/// file in `captures_dir`. It never deletes a file that the user keeps in a different folder.
+pub fn History.remove(mut h: History, id: str, delete_file: bool) -> Removed needs { std.sys.Fs } fails { std.sys.IoError } {
+    let .Some(at) = h.entries.find_index { e => e.id == id } else { return .NotKnown }
+    let before = h.entries.clone()
+    let .Some(e) = h.entries.try_remove(at) else { return .NotKnown }
+    h.save_or(move before)?
+    h.drop_file(e.thumb)?
+    if !delete_file { return .EntryOnly }
+    if !h.owns(e.path) { return .FileNotOurs }
+    let shared = h.entries.any { other => other.path == e.path }
+    if shared { return .EntryOnly }
+    h.drop_file(e.path)?
+    .FileToo
+}
+
+/// True for a file in our `captures` or `thumbs` folder.
+pub fn History.owns(h: History, path: str) -> bool {
+    let clean = std.path.normalize(path)
+    clean.starts_with("${std.path.normalize(h.captures_dir())}/") || clean.starts_with("${std.path.normalize(h.thumbs_dir())}/")
+}
+
+/// Deletes a file of ours. A file that is gone is not an error.
+priv fn History.drop_file(h: History, path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.is_empty() || !h.owns(path) { return }
+    if (try std.sys.Fs.remove(path)) is .Err(e) { if !(e.kind is .NotFound) { fail e.clone() } }
+}
+
+/// Keeps the newest `limit` entries. The files of old entries are deleted only if they are ours.
+/// Returns the number of entries that it removed.
+pub fn History.prune(mut h: History, limit: u64) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    if h.entries.len() <= limit { return 0 }
+    let old = h.entries.slice(limit, h.entries.len())
+    let before = h.entries.clone()
+    h.entries.truncate(limit)
+    h.save_or(move before)?
+    for e in old {
+        h.drop_file(e.thumb)?
+        let shared = h.entries.any { other => other.path == e.path }
+        if !shared { h.drop_file(e.path)? }
+    }
+    old.len()
+}
+
+/// Removes the entries whose file is gone. Returns the number of entries.
+pub fn History.forget_missing(mut h: History) -> u64 needs { std.sys.Fs } fails { std.sys.IoError } {
+    let ids: Vec<str> = []
+    for e in h.entries { if is_missing(e) { ids.push(e.id.clone()) } }
+    for id in ids { let _ = h.remove(id, false)? }
+    ids.len()
+}
+
+/// Finds entries that have all the words, in any field and any order. Case does not matter. An
+/// empty query gives all entries. The newest is first.
+pub fn History.search(h: History, query: str, filter: KindFilter = .All, limit: u64 = 5000) -> Vec<Entry> {
+    let words = std.text.split_whitespace(std.text.lower(query))
+    let out: Vec<Entry> = []
+    for e in h.entries {
+        if out.len() >= limit { break }
+        if filter is .Only { kind } { if kind != e.kind { continue } }
+        let hay = search_text(e)
+        let good = words.all { w => hay.contains(w) }
+        if good { out.push(e.clone()) }
+    }
+    out
+}
+
+fn search_text(e: Entry) -> str {
+    let kind = match e.kind { .Image => "image", .Video => "video", .Gif => "gif" }
+    let when = date_text(std.time.utc(std.time.Timestamp { ns: std.num.clamp(e.time_ms, 0, 9000000000000) * 1000000 }))
+    std.text.lower("${std.path.file_name(e.path) ?? ""}\n${e.app}\n${e.mode}\n${kind}\n${when}\n${e.w}x${e.h}\n${e.link}\n${std.text.join(e.tags, "\n")}\n${e.ocr}")
+}

@@ -1,0 +1,248 @@
+namespace raster
+
+/// Whole pixels: `x0 <= x < x1`, `y0 <= y < y1`.
+@derive(Copy, Eq, Show)
+priv struct Span2 { pub x0: u64, pub y0: u64, pub x1: u64, pub y1: u64 }
+
+/// The pixels that `r` touches, limited to a `w` x `h` picture. `.None` when it touches none.
+priv fn touched(r: annotate.Rect, w: u64, h: u64) -> Option<Span2> {
+    let left = std.f64.min(r.x, r.x + r.w)
+    let top = std.f64.min(r.y, r.y + r.h)
+    let right = std.f64.max(r.x, r.x + r.w)
+    let bottom = std.f64.max(r.y, r.y + r.h)
+    let s = Span2 {
+        x0: std.f64.clamp(std.f64.floor(left), 0.0, w.to_f64()).to_u64(),
+        y0: std.f64.clamp(std.f64.floor(top), 0.0, h.to_f64()).to_u64(),
+        x1: std.f64.clamp(std.f64.ceil(right), 0.0, w.to_f64()).to_u64(),
+        y1: std.f64.clamp(std.f64.ceil(bottom), 0.0, h.to_f64()).to_u64(),
+    }
+    if s.x1 <= s.x0 || s.y1 <= s.y0 { return .None }
+    .Some(s)
+}
+
+/// Cuts out an area. The edges go to the nearest whole pixel, and stay in the picture.
+pub fn crop(img: Image, r: annotate.Rect) -> Image fails { Error } {
+    let near = annotate.Rect {
+        x: std.f64.round(r.x),
+        y: std.f64.round(r.y),
+        w: std.f64.round(r.x + r.w) - std.f64.round(r.x),
+        h: std.f64.round(r.y + r.h) - std.f64.round(r.y),
+    }
+    let .Some(s) = touched(near, img.w, img.h) else { fail .BadSize }
+    let w = s.x1 - s.x0
+    let h = s.y1 - s.y0
+    let out = Vec.with_capacity<u8>(w * h * 4)
+    let src = img.rgba.view_of()
+    for y in s.y0..s.y1 {
+        let at = (y * img.w + s.x0) * 4
+        out.push_bytes(src[at..at + w * 4])
+    }
+    Image { w, h, rgba: out, dpi: img.dpi }
+}
+
+/// Scales to exactly `w` x `h`. A smaller result uses area averages, so thumbnails do not flicker.
+pub fn resize(img: Image, w: u64, h: u64) -> Image fails { Error } {
+    if w == 0 || h == 0 || img.w == 0 || img.h == 0 || w * h > MAX_PIXELS { fail .BadSize }
+    if w == img.w && h == img.h { return img.clone() }
+    let xs = weights(img.w, w)
+    let ys = weights(img.h, h)
+    let src = img.rgba.view_of()
+    let out = Vec.zeroed_u8(w * h * 4)
+    let sum: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+    let line: Vec<f32> = Vec.filled(w * 4, 0.0f32)
+    let held: u64 = std.u64.MAX
+    for y in 0..h {
+        for i in 0..w * 4 { sum[i] = 0.0f32 }
+        for k in ys.first[y]..ys.first[y + 1] {
+            let sy = ys.at[k]
+            // Consecutive output rows share a source row at most, so one kept row is enough.
+            if sy != held {
+                squeeze_row(src[sy * img.w * 4..(sy + 1) * img.w * 4], xs, mut line)
+                held = sy
+            }
+            let f = ys.part[k]
+            for i in 0..w * 4 { sum[i] = sum[i] + line[i] * f }
+        }
+        let d = out.slice_mut(y * w * 4, (y + 1) * w * 4)
+        for x in 0..w {
+            let a = sum[x * 4 + 3]
+            if a > 0.0f32 {
+                for c in 0..3u64 { d[x * 4 + c] = (sum[x * 4 + c] / a + 0.5f32).to_u8() }
+                d[x * 4 + 3] = (a * 255.0f32 + 0.5f32).to_u8()
+            }
+        }
+    }
+    Image { w, h, rgba: out, dpi: img.dpi * w.to_f64() / img.w.to_f64() }
+}
+
+/// Makes the picture fit in `max_w` x `max_h` with the same shape. It never makes it larger.
+pub fn thumbnail(img: Image, max_w: u64, max_h: u64) -> Image fails { Error } {
+    if img.w == 0 || img.h == 0 || max_w == 0 || max_h == 0 { fail .BadSize }
+    let k = std.f64.min(max_w.to_f64() / img.w.to_f64(), max_h.to_f64() / img.h.to_f64())
+    if k >= 1.0 { return img.clone() }
+    let w = std.num.max(std.f64.round(img.w.to_f64() * k).to_u64(), 1)
+    let h = std.num.max(std.f64.round(img.h.to_f64() * k).to_u64(), 1)
+    resize(img, w, h)?
+}
+
+/// Which source pixels make each output pixel: entries `first[i]..first[i + 1]` of `at` and `part`.
+priv struct Weights { pub first: Vec<u64>, pub at: Vec<u64>, pub part: Vec<f32> }
+
+priv fn weights(from: u64, to: u64) -> Weights {
+    let w = Weights { first: [], at: [], part: [] }
+    let step = from.to_f64() / to.to_f64()
+    for i in 0..to {
+        w.first.push(w.at.len())
+        if step > 1.0 {
+            let a = i.to_f64() * step
+            let b = std.f64.min(a + step, from.to_f64())
+            let k = a.to_u64()
+            while k < from && k.to_f64() < b {
+                let part = std.f64.min(b, k.to_f64() + 1.0) - std.f64.max(a, k.to_f64())
+                if part > 0.000001 {
+                    w.at.push(k)
+                    w.part.push((part / (b - a)).to_f32())
+                }
+                k = k + 1
+            }
+        } else {
+            let c = std.f64.clamp((i.to_f64() + 0.5) * step - 0.5, 0.0, from.to_f64() - 1.0)
+            let k = c.to_u64()
+            let t = c - k.to_f64()
+            w.at.push(k)
+            w.part.push((1.0 - t).to_f32())
+            if t > 0.0 {
+                w.at.push(k + 1)
+                w.part.push(t.to_f32())
+            }
+        }
+    }
+    w.first.push(w.at.len())
+    w
+}
+
+/// Scales one row. Colours come out multiplied by alpha (0 to 255), and alpha is 0 to 1.
+priv fn squeeze_row(src: [u8], xs: Weights, mut line: [f32]) {
+    let n = xs.first.len() - 1
+    let first = xs.first.view_of()
+    let at = xs.at.view_of()
+    let part = xs.part.view_of()
+    for x in 0..n {
+        let r = 0.0f32
+        let g = 0.0f32
+        let b = 0.0f32
+        let a = 0.0f32
+        for k in first[x]..first[x + 1] {
+            let i = at[k] * 4
+            let f = part[k] * src[i + 3].to_f32() / 255.0f32
+            r = r + src[i].to_f32() * f
+            g = g + src[i + 1].to_f32() * f
+            b = b + src[i + 2].to_f32() * f
+            a = a + f
+        }
+        line[x * 4] = r
+        line[x * 4 + 1] = g
+        line[x * 4 + 2] = b
+        line[x * 4 + 3] = a
+    }
+}
+
+@derive(Copy) priv struct Crossing { pub x: f64, pub turn: i32 }
+
+priv const SUBROWS: u64 = 8
+
+/// Keeps the inside of a freehand outline, with a smooth edge, and cuts to its bounds. The outside is
+/// fully transparent, with no colour left in it. A line that crosses itself does not make a hole.
+pub fn mask_polygon(img: Image, points: [annotate.Point]) -> Image fails { Error } {
+    if points.len() < 3 { fail .BadSize }
+    let lo = points[0]
+    let hi = points[0]
+    for p in points {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) { fail .BadSize }
+        lo = annotate.Point { x: std.f64.min(lo.x, p.x), y: std.f64.min(lo.y, p.y) }
+        hi = annotate.Point { x: std.f64.max(hi.x, p.x), y: std.f64.max(hi.y, p.y) }
+    }
+    let .Some(s) = touched(annotate.Rect { x: lo.x, y: lo.y, w: hi.x - lo.x, h: hi.y - lo.y }, img.w, img.h)
+    else { fail .BadSize }
+    let w = s.x1 - s.x0
+    let h = s.y1 - s.y0
+    let out = Vec.zeroed_u8(w * h * 4)
+    let src = img.rgba.view_of()
+    let cover: Vec<f64> = Vec.filled(w, 0.0)
+    let cross: Vec<Crossing> = []
+    for y in 0..h {
+        for x in 0..w { cover[x] = 0.0 }
+        for sub in 0..SUBROWS {
+            let sy = (s.y0 + y).to_f64() + (sub.to_f64() + 0.5) / SUBROWS.to_f64()
+            cross.clear()
+            for i in 0..points.len() {
+                let a = points[i]
+                let b = points[(i + 1) % points.len()]
+                if (a.y <= sy) == (b.y <= sy) { continue }
+                cross.push(Crossing {
+                    x: a.x + (sy - a.y) * (b.x - a.x) / (b.y - a.y) - s.x0.to_f64(),
+                    turn: if a.y < b.y { 1 } else { 0 - 1 },
+                })
+            }
+            cross.sort_by { (a: Crossing, b: Crossing) -> std.Ordering =>
+                if a.x < b.x { .Less } else if a.x > b.x { .Greater } else { .Equal }
+            }
+            let wind: i32 = 0
+            let from = 0.0
+            for c in cross {
+                if wind == 0 { from = c.x }
+                wind = wind + c.turn
+                if wind == 0 { cover_span(mut cover, from, c.x) }
+            }
+        }
+        for x in 0..w {
+            let c = std.f64.min(cover[x] / SUBROWS.to_f64(), 1.0)
+            let at = ((s.y0 + y) * img.w + s.x0 + x) * 4
+            let alpha = (src[at + 3].to_f64() * c + 0.5).to_u8()
+            if alpha > 0 {
+                let to = (y * w + x) * 4
+                out[to] = src[at]
+                out[to + 1] = src[at + 1]
+                out[to + 2] = src[at + 2]
+                out[to + 3] = alpha
+            }
+        }
+    }
+    Image { w, h, rgba: out, dpi: img.dpi }
+}
+
+/// Adds the part of each pixel that `from..to` covers.
+priv fn cover_span(mut cover: [f64], from: f64, to: f64) {
+    let a = std.f64.clamp(from, 0.0, cover.len().to_f64())
+    let b = std.f64.clamp(to, 0.0, cover.len().to_f64())
+    if b <= a { return }
+    let x = a.to_u64()
+    while x < cover.len() && x.to_f64() < b {
+        cover[x] = cover[x] + std.f64.min(b, x.to_f64() + 1.0) - std.f64.max(a, x.to_f64())
+        x = x + 1
+    }
+}
+
+/// Multiplies an area by a marker colour `0xRRGGBB`. Dark text stays readable. `opacity` is 0 to 1.
+pub fn highlight_rect(mut img: Image, r: annotate.Rect, rgb: u32, opacity: f64) {
+    let .Some(s) = touched(r, img.w, img.h) else { return }
+    let o = std.f64.clamp(opacity, 0.0, 1.0)
+    // One table for each channel: value -> value * mix(255, colour, opacity) / 255.
+    let table = Vec.zeroed_u8(768)
+    for c in 0..3u64 {
+        let ink = ((rgb >> (16 - c * 8).to_u32()) & 255).to_f64()
+        let k = 1.0 - o + o * ink / 255.0
+        for v in 0..256u64 { table[c * 256 + v] = (v.to_f64() * k + 0.5).to_u8() }
+    }
+    let t = table.view_of()
+    let w = img.w
+    let d = img.rgba.view_of_mut()
+    for y in s.y0..s.y1 {
+        for x in s.x0..s.x1 {
+            let i = (y * w + x) * 4
+            d[i] = t[d[i].to_u64()]
+            d[i + 1] = t[256 + d[i + 1].to_u64()]
+            d[i + 2] = t[512 + d[i + 2].to_u64()]
+        }
+    }
+}

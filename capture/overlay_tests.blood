@@ -1,0 +1,143 @@
+namespace capture
+
+// The overlay runs without a window here, over synthetic displays. See bs_capture_test_overlay.
+
+fn scratch(name: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/bs-capture-$name" }
+
+// Waits for the next event that is not a countdown tick.
+fn wait_event(ms: i32) -> native.Event needs { Kit, native.Events } {
+    let left = ms
+    while left > 0 {
+        while true {
+            let .Some(e) = native.next_event() else { break }
+            if e.kind != "capture.tick" { return e }
+        }
+        let _ = Kit.pump(20)
+        left -= 20
+    }
+    native.Event { kind: "timeout", payload: "" }
+}
+
+fn play(mode: Mode, o: Options, script: str) -> native.Event needs { Kit, native.Events } {
+    let code = Kit.overlay(native_options(mode, o), mode.name(), o.path, script)
+    if code != 0 { return native.Event { kind: "script", payload: "$code" } }
+    wait_event(3000)
+}
+
+fn size_of(w: i64, h: i64) -> i64 { w * 65536 + h }
+
+test "area drag cuts exact pixels" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("area.png")
+        let e = play(.Area, Options { path: p.clone() }, "hover 0 390 290;down 0 340 250 0 1;drag 0 390 280 0;up 0 390 280")
+        assert e.kind == "capture.done"
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.mode == "area"
+        assert d.rect == Rect { x: 340.0, y: 250.0, w: 50.0, h: 30.0 }
+        assert Kit.size(p) == size_of(100, 60)
+        assert Kit.mismatch(p, 680, 500, 1, 0) == 0
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "space moves the selection during the drag" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("space.png")
+        let e = play(.Area, Options { path: p.clone() }, "down 0 100 100 0 1;drag 0 150 140 0;key 49 1 0;drag 0 160 170 0;key 49 0 0;drag 0 170 175 0;up 0 170 175")
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.rect == Rect { x: 110.0, y: 130.0, w: 60.0, h: 45.0 }
+        assert Kit.mismatch(p, 220, 260, 1, 0) == 0
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "second display with scale 1, and shift for a square" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("second.png")
+        let e = play(.Ocr, Options { path: p.clone() }, "down 1 10 20 0 1;drag 1 50 30 131072;up 1 50 30") // 1 << 17 is Shift
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.mode == "ocr"
+        assert d.rect == Rect { x: 410.0, y: 20.0, w: 40.0, h: 40.0 }
+        assert Kit.size(p) == size_of(40, 40)
+        assert Kit.mismatch(p, 10, 20, 1, 0) == 0
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "a click takes the front window" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("window.png")
+        let e = play(.Window, Options { path: p.clone() }, "hover 0 60 50;down 0 60 50 0 1;up 0 60 50")
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.mode == "window"
+        assert d.rect == Rect { x: 50.0, y: 40.0, w: 120.0, h: 90.0 }
+        assert Kit.mismatch(p, 100, 80, 1, 0) == 0
+        let f = play(.Area, Options { path: p.clone() }, "hover 0 35 25;down 0 35 25 0 1;up 0 35 25")
+        let .Some(g) = parse_done(f.payload) else { assert false; return }
+        assert g.rect == Rect { x: 30.0, y: 20.0, w: 300.0, h: 200.0 }
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "adjust mode: arrows, handle, Return" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("adjust.png")
+        // Drag, right 1, down 10 (Shift), wider by 1 (Option), then pull the lower right handle.
+        let s = "down 0 200 100 0 1;drag 0 260 140 0;up 0 260 140;key 124 1 0;key 125 1 131072;key 124 1 524288;down 0 262 150 0 1;drag 0 281 160 0;up 0 281 160;key 36 1 0"
+        let e = play(.Area, Options { path: p.clone(), adjust: true }, s)
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.rect == Rect { x: 201.0, y: 110.0, w: 80.0, h: 50.0 }
+        assert Kit.mismatch(p, 402, 220, 1, 0) == 0
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "lasso gives the bounds and the corners in pixels" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("lasso.png")
+        let e = play(.Lasso, Options { path: p.clone() }, "down 0 100 50 0 1;drag 0 150 60 0;drag 0 140 120 0;drag 0 90 110 0;up 0 90 110")
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.mode == "lasso"
+        assert d.rect == Rect { x: 90.0, y: 50.0, w: 60.0, h: 70.0 }
+        assert Kit.size(p) == size_of(120, 140)
+        assert Kit.mismatch(p, 180, 100, 1, 0) == 0
+        assert d.points == [Point { x: 20.0, y: 0.0 }, Point { x: 120.0, y: 20.0 }, Point { x: 100.0, y: 140.0 }, Point { x: 0.0, y: 120.0 }]
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "Esc cancels, and a tiny drag on the desktop does nothing" {
+    provide { Kit, Screen, native.Events, std.sys.Host } {
+        let p = scratch("cancel.png")
+        let e = play(.Area, Options { path: p.clone(), snap: false }, "down 0 5 5 0 1;drag 0 6 6 0;up 0 6 6;key 53 1 0")
+        assert e.kind == "capture.cancel"
+        assert e.payload == "area"
+        assert !is_active()
+        assert !std.sys.Fs.exists(p)?
+    }
+}
+
+test "picked area names its purpose and display" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let n = NativeOptions { mode: 10, ..native_options(.Area, Options { path: "", adjust: true }) }
+        assert Kit.overlay(n, "record", "", "down 1 10 20 0 1;drag 1 110 80 0;up 1 110 80;down 1 50 50 0 2") == 0
+        let e = wait_event(3000)
+        assert e.kind == "area.picked"
+        let .Some(a) = parse_picked(e.payload) else { assert false; return }
+        assert a.purpose == "record"
+        assert a.display == 8
+        assert a.rect == Rect { x: 410.0, y: 20.0, w: 100.0, h: 60.0 }
+    }
+}
+
+test "a second capture is refused while one runs" {
+    provide { Kit, Screen, native.Events, std.sys.Host } {
+        let o = Options { path: scratch("busy.png") }
+        assert Kit.overlay(native_options(.Area, o), "area", o.path, "") == 0
+        assert Kit.overlay(native_options(.Area, o), "area", o.path, "") == -1
+        assert is_active()
+        cancel()?
+        assert wait_event(1000).kind == "capture.cancel"
+        assert !is_active()
+    }
+}

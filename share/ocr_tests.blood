@@ -1,0 +1,109 @@
+namespace share
+
+// The first accurate request of a new test program can take minutes, so these tests set the limit
+// to 0. Then the accurate call always times out, and the fallback gives the result.
+
+test "text in reading order, with boxes in pixels" {
+    provide { std.sys.Host, Native, Kit, native.Events } {
+        let t = std.r#test.TempDir.with_prefix("bs-ocr")?
+        let _ = Kit.ocr_limit(0)
+        defer std.r#test.TempDir.close(move t)?
+        let png = t.join("a.png")?
+        assert Kit.draw(png, 900, 400, "50,40,36,First line here\n50,120,36,Second row\n50,300,36,Bottom text") == 0
+        ocr(png)?
+        let (path, text) = parse_ocr(wait_for("ocr.done ocr.error").payload)
+        assert path == png
+        assert text == "First line here\nSecond row\nBottom text" && Kit.ocr_was_fast() == 1
+        ocr_boxes(png)?
+        let r = parse_boxes(wait_for("ocr.boxes ocr.error").payload)
+        assert r.boxes.len() == 3 && r.boxes[1].text == "Second row"
+        let b = r.boxes[1].rect
+        assert b.x > 40.0 && b.x < 60.0 && b.y > 110.0 && b.y < 145.0 && b.w > 130.0 && b.w < 240.0 && b.h > 20.0 && b.h < 60.0
+        std.sys.Fs.write(t.join("bad.png")?, std.bytes.of_str("no image"))?
+        ocr(t.join("bad.png")?)?
+        assert wait_for("ocr.done ocr.error").kind == "ocr.error"
+        assert (try ocr(t.join("none.png")?)).is_err()
+    }
+}
+
+test "two columns, and a tall image" {
+    provide { std.sys.Host, Native, Kit, native.Events } {
+        let t = std.r#test.TempDir.with_prefix("bs-ocr2")?
+        let _ = Kit.ocr_limit(0)
+        defer std.r#test.TempDir.close(move t)?
+        let png = t.join("c.png")?
+        let spec = "40,20,40,A very wide title that covers the complete page width today"
+        for i in 1..5 {
+            let y = 60 + i * 50
+            spec.push("\n40,$y,28,Left column text number $i\n700,$y,28,Right column text number $i")
+        }
+        assert Kit.draw(png, 1200, 340, spec) == 0
+        ocr(png)?
+        let (_, text) = parse_ocr(wait_for("ocr.done ocr.error").payload)
+        assert text.find("Left column text number 4")? < text.find("Right column text number 1")?
+
+        let tall = t.join("tall.png")?
+        let rows = "40,10,24,Row number 100"
+        for i in 1..90 { rows.push("\n40,${10 + i * 100},24,Row number ${100 + i}") }
+        assert Kit.draw(tall, 700, 9000, rows) == 0
+        ocr(tall)?
+        let (_, all) = parse_ocr(wait_for("ocr.done ocr.error").payload)
+        let lines = all.lines()
+        assert lines.len() == 90
+        for i in 0..90 { assert lines[i] == "Row number ${100 + i}" }
+    }
+}
+
+test "sensitive parts of a real image" {
+    provide { std.sys.Host, Native, Kit, native.Events } {
+        let t = std.r#test.TempDir.with_prefix("bs-sens")?
+        let _ = Kit.ocr_limit(0)
+        defer std.r#test.TempDir.close(move t)?
+        let png = t.join("s.png")?
+        let spec = "40,30,32,Contact jane.doe@example.com for help\n40,110,32,Card 4242 4242 4242 4242 is active\n40,190,32,Password: Tr0ub4dor99\n40,270,32,The weather is good today"
+        assert Kit.draw(png, 1000, 350, spec) == 0
+        ocr_detail(png)?
+        let r = parse_boxes(wait_for("ocr.detail ocr.error").payload)
+        let f = find_sensitive(r.boxes)
+        assert r.boxes.len() == 4 && !r.boxes[0].spans.is_empty()
+        let kinds = [std.text.show(x.kind) for x in f]
+        assert std.text.join(kinds, " ").replace("share.", "").replace("SensitiveKind.", "") == "Email Card Password"
+        // Only the address: not `Contact` before it, and not `for help` after it.
+        let line = r.boxes[0].rect
+        assert f[0].rect.x > line.x + 90.0 && f[0].rect.x + f[0].rect.w < line.x + line.w - 60.0
+        assert f[0].rect.w > 300.0 && f[0].rect.h > 20.0
+        // The complete number and the complete password, but not their labels.
+        assert f[1].rect.x > 90.0 && f[1].rect.x < 114.0 && f[1].rect.x + f[1].rect.w > 434.0
+        assert f[2].rect.x > 160.0 && f[2].rect.x < 186.0 && f[2].rect.x + f[2].rect.w > 374.0
+    }
+}
+
+test "a QR code" {
+    provide { std.sys.Host, Native, Kit, native.Events } {
+        let t = std.r#test.TempDir.with_prefix("bs-qr")?
+        defer std.r#test.TempDir.close(move t)?
+        let png = t.join("q.png")?
+        assert Kit.qr(png, "https://example.com/a,b?x=1") == 0
+        read_codes(png)?
+        let r = parse_boxes(wait_for("ocr.codes ocr.error").payload)
+        assert r.boxes.len() == 1 && r.boxes[0].text == "https://example.com/a,b?x=1"
+        assert r.boxes[0].rect.x > 20.0 && r.boxes[0].rect.w > 100.0
+    }
+}
+
+test "a slow accurate request gives one result, in time" {
+    provide { std.sys.Host, Native, Kit, native.Events } {
+        let t = std.r#test.TempDir.with_prefix("bs-late")?
+        defer std.r#test.TempDir.close(move t)?
+        let png = t.join("a.png")?
+        assert Kit.draw(png, 600, 100, "40,30,32,Only one line") == 0
+        // Accurate or fast: both are correct here, because it depends on the state of the Mac.
+        let _ = Kit.ocr_limit(1500)
+        for _ in 0..3 { ocr(png)? }
+        let start = std.perf.now_ns()
+        for _ in 0..3 { assert parse_ocr(wait_for("ocr.done ocr.error").payload).1 == "Only one line" }
+        assert std.perf.now_ns() - start < 15000000000
+        let _ = Kit.pump(500)
+        assert native.next_event().is_none()
+    }
+}

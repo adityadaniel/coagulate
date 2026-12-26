@@ -1,0 +1,133 @@
+namespace shell
+
+/// One menu row. Use `item`, `separator` and `submenu` to make one.
+pub struct MenuItem {
+    pub title: str = ""
+    /// The payload of the `menu` event when the user picks the row.
+    pub command: str = ""
+    /// A shortcut text such as `ctrl+shift+4`. It is shown in the row.
+    pub shortcut: str = ""
+    pub enabled: bool = true
+    pub checked: bool = false
+    pub separator: bool = false
+    /// Path of a picture. A small thumbnail is shown before the title.
+    pub image: str = ""
+    pub children: Vec<MenuItem> = []
+}
+
+/// The form that the native side reads.
+@derive(std.Json) struct WireItem {
+    title: str, command: str, key: u32, mods: u32, enabled: bool, checked: bool, separator: bool,
+    image: str, children: Vec<WireItem>
+}
+
+pub fn item(title: str, command: str) -> MenuItem { MenuItem { title: title.clone(), command: command.clone() } }
+pub fn separator() -> MenuItem { MenuItem { separator: true } }
+pub fn submenu(title: str, move children: Vec<MenuItem>) -> MenuItem { MenuItem { title: title.clone(), children } }
+
+fn wire(m: MenuItem) -> WireItem fails { ShortcutError } {
+    let key = 0u32
+    let mods = 0u32
+    if !m.shortcut.trim().is_empty() {
+        let s = Shortcut.parse(m.shortcut)?
+        mods = s.mods
+        if key_of(s.code) is .Some(found) { key = found.menu }
+    }
+    let children: Vec<WireItem> = []
+    for child in m.children { children.push(wire(child)?) }
+    WireItem {
+        title: m.title.clone(), command: m.command.clone(), key, mods, enabled: m.enabled, checked: m.checked,
+        separator: m.separator, image: m.image.clone(), children
+    }
+}
+
+fn menu_json(items: [MenuItem]) -> str fails { ShortcutError } {
+    let rows: Vec<WireItem> = []
+    for m in items { rows.push(wire(m)?) }
+    std.json.encode(rows)
+}
+
+/// Puts the icon in the menu bar with this menu. A pick posts the event `menu` with the command id.
+/// Call it on the main thread after the `ui` window host starts, or before `ui.app.run`.
+pub fn install_menu(tip: str, items: [MenuItem]) needs { Mac } fails { ShellError, ShortcutError } {
+    let json = menu_json(items)?
+    done(Mac.status_install(tip))?
+    done(Mac.status_menu(json))?
+}
+
+/// Replaces the menu.
+pub fn set_menu(items: [MenuItem]) needs { Mac } fails { ShellError, ShortcutError } {
+    let json = menu_json(items)?
+    done(Mac.status_menu(json))?
+}
+
+/// Takes the icon out of the menu bar.
+pub fn remove_menu() needs { Mac } { Mac.status_remove() }
+
+/// `1:05`, or `1:02:03` from one hour.
+pub fn elapsed_text(ms: u64) -> str {
+    let s = ms / 1000
+    let out = ""
+    if s >= 3600 {
+        out.push("${s / 3600}:")
+        std.text.push_u64_pad_start(mut out, s / 60 % 60, 2, std.text.Char('0'))
+    } else { out.push("${s / 60}") }
+    out.push(":")
+    std.text.push_u64_pad_start(mut out, s % 60, 2, std.text.Char('0'))
+    out
+}
+
+/// Shows the red recording icon and the time in the menu bar. Call it for each `record.tick`.
+pub fn show_recording(elapsed_ms: u64) needs { Mac } fails { ShellError } {
+    done(Mac.status_recording(1, elapsed_text(elapsed_ms)))?
+}
+
+/// Goes back to the normal icon.
+pub fn hide_recording() needs { Mac } fails { ShellError } { done(Mac.status_recording(0, ""))? }
+
+/// A display for the menu.
+pub struct MenuDisplay { pub id: u32, pub name: str }
+
+/// A capture for the menu. `thumb` can be empty.
+pub struct MenuRecent { pub title: str, pub thumb: str = "" }
+
+fn bound(title: str, command: str, bindings: [Binding]) -> MenuItem {
+    let keys = ""
+    for b in bindings { if b.command == command && (try parse_checked(b.shortcut)).is_ok() { keys = b.shortcut.clone() } }
+    MenuItem { shortcut: keys, ..item(title, command) }
+}
+
+/// The normal menu of the app, with the command ids of `ARCHITECTURE.md`.
+pub fn standard_menu(bindings: [Binding], displays: [MenuDisplay], recents: [MenuRecent], recording: bool) -> Vec<MenuItem> {
+    let rows: Vec<MenuItem> = [
+        bound("Capture Area", "capture.area", bindings)
+        bound("Capture Window", "capture.window", bindings)
+        bound("Capture Full Screen", "capture.fullscreen", bindings)
+    ]
+    if displays.len() > 1 {
+        rows.push(submenu("Capture Display", [item(d.name, "capture.display:${d.id}") for d in displays]))
+    }
+    rows.push(bound("Capture Freehand Shape", "capture.lasso", bindings))
+    rows.push(bound("Capture Scrolling Page", "capture.scroll", bindings))
+    rows.push(bound("Capture After a Delay", "capture.timed", bindings))
+    rows.push(bound("Copy Text from Screen", "capture.ocr", bindings))
+    rows.push(separator())
+    rows.push(bound(if recording { "Stop Recording" } else { "Record Area" }, "record.toggle", bindings))
+    if !recording { rows.push(item("Record Screen", "record.screen")) }
+    rows.push(separator())
+    let recent_rows: Vec<MenuItem> = []
+    let n = 0u64
+    for r in recents {
+        recent_rows.push(MenuItem { image: r.thumb.clone(), ..item(r.title, "open.recent:${n}") })
+        n += 1
+    }
+    if recent_rows.is_empty() { recent_rows.push(MenuItem { enabled: false, ..item("No captures yet", "") }) }
+    rows.push(submenu("Recent Captures", move recent_rows))
+    rows.push(bound("History", "open.history", bindings))
+    rows.push(bound("Launcher", "open.launcher", bindings))
+    rows.push(submenu("Pinned Pictures", [item("Unlock All", "pins.unlock"), item("Close All", "pins.close")]))
+    rows.push(separator())
+    rows.push(MenuItem { shortcut: "cmd+,", ..item("Settings…", "open.settings") })
+    rows.push(MenuItem { shortcut: "cmd+q", ..item("Quit", "quit") })
+    rows
+}

@@ -1,0 +1,91 @@
+namespace share
+
+/// The macOS side of this package, in `csrc/*.m`. Call the functions of `share` instead.
+/// A negative result is a failure; `last_error` then has its text for the calling thread.
+/// A text result gives the length that it needs, and writes only when the buffer is large enough.
+pub extern service Native {
+    fn last_error(mut out: [u8]) -> i64 = "bs_share_last_error";
+    // Clipboard, share sheet and drag.
+    fn copy_image(path: [u8], board: [u8]) -> i32 = "bs_share_copy_image";
+    fn copy_file(path: [u8], board: [u8]) -> i32 = "bs_share_copy_file";
+    fn copy_text(text: [u8], board: [u8]) -> i32 = "bs_share_copy_text";
+    fn sheet(path: [u8], status_item: i32, x: f64, y: f64, w: f64, h: f64) -> i32 = "bs_share_sheet";
+    fn begin_drag(path: [u8], window: i64) -> i32 = "bs_share_begin_drag";
+    // Quick-access panels.
+    fn quick_show(path: [u8], corner: i32, width: f64, dismiss_s: f64) -> i32 = "bs_share_quick_show";
+    fn quick_close(id: i32) -> i32 = "bs_share_quick_close";
+    fn quick_list(mut out: [u8]) -> i64 = "bs_share_quick_list";
+    // Pins.
+    fn pin(path: [u8], x: f64, y: f64, scale: f64, opacity: f64, fade_to: f64, flags: i32) -> i32 = "bs_share_pin";
+    fn unpin(id: i32) -> i32 = "bs_share_unpin";
+    fn pin_set(id: i32, what: i32, value: f64) -> i32 = "bs_share_pin_set";
+    fn pin_list(mut out: [u8]) -> i64 = "bs_share_pin_list";
+    // Vision.
+    fn recognize(path: [u8], kind: i32) -> i32 = "bs_share_recognize";
+    // Upload.
+    fn upload(path: [u8], method: [u8], url: [u8], headers: [u8], field: [u8], mime: [u8], link_kind: i32, link_arg: [u8], timeout_s: f64) -> i32 = "bs_share_upload";
+    fn upload_cancel(path: [u8]) -> i32 = "bs_share_upload_cancel";
+    fn file_sha256(path: [u8], mut out: [u8]) -> i64 = "bs_share_file_sha256";
+    fn file_size(path: [u8]) -> i64 = "bs_share_file_size";
+    fn random_id(mut out: [u8]) -> i64 = "bs_share_random_id";
+    fn amz_date(mut out: [u8]) -> i64 = "bs_share_amz_date";
+    // Local share server.
+    fn server_start(dir: [u8], port: i32, lan: i32) -> i32 = "bs_share_server_start";
+    fn server_stop() -> i32 = "bs_share_server_stop";
+    fn server_port() -> i32 = "bs_share_server_port";
+    fn server_base(mut out: [u8]) -> i64 = "bs_share_server_base";
+    fn server_publish(path: [u8], mime: [u8], base: [u8]) -> i32 = "bs_share_server_publish";
+    fn server_remove(dir: [u8], id: [u8]) -> i32 = "bs_share_server_remove";
+    // Keychain.
+    fn secret_store(service: [u8], account: [u8], value: [u8]) -> i32 = "bs_share_secret_store";
+    fn secret_read(service: [u8], account: [u8], mut out: [u8]) -> i64 = "bs_share_secret_read";
+    fn secret_delete(service: [u8], account: [u8]) -> i32 = "bs_share_secret_delete";
+}
+
+/// A failed operation. `message` never holds a token or a URL.
+@derive(Show) pub struct ShareError { pub op: str, pub message: str }
+
+/// Text that native code wrote, cut to its length.
+priv fn text_of(buf: [u8], n: i64) -> str {
+    if n <= 0 { return "" }
+    std.text.from_utf8_lossy(buf[0..std.num.min(n.to_u64(), buf.len())])
+}
+
+priv fn native_error(op: str) -> ShareError needs { Native } {
+    let buf: Vec<u8> = Vec.filled(1024, 0u8)
+    let n = Native.last_error(mut buf)
+    ShareError { op: op.clone(), message: text_of(buf, n) }
+}
+
+/// Turns a negative result into a `ShareError`.
+priv fn checked(op: str, code: i32) -> i32 needs { Native } fails { ShareError } {
+    if code < 0 { fail native_error(op) }
+    code
+}
+
+/// Event payloads separate fields with tabs, so a path with a control character has no safe form.
+priv fn check_path(op: str, path: str) fails { ShareError } {
+    if path.is_empty() { fail ShareError { op: op.clone(), message: "The path is empty" } }
+    for i in 0..path.len() {
+        let b = path.byte(i)
+        if b < 32 || b == 127 { fail ShareError { op: op.clone(), message: "The path has a control character" } }
+    }
+}
+
+/// Undoes the escapes of text in events: `\n`, `\t` and `\\`.
+pub fn unescape(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let i: u64 = 0
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            let c = s.byte(i + 1)
+            out.push_byte(if c == 'n' { '\n' } else if c == 't' { '\t' } else { c })
+            i = i + 2
+        } else {
+            out.push_byte(b)
+            i = i + 1
+        }
+    }
+    std.text.from_utf8_lossy(out)
+}

@@ -1,0 +1,38 @@
+namespace record
+
+/// Pure layout and timing, in `csrc/bs_record_math.c`. The recorder uses the same functions.
+pub extern service Layout {
+    fn video_time(t: f64, start: f64, pauses: [f64]) -> f64 = "bs_record_video_time";
+    fn in_pause(t: f64, pauses: [f64]) -> i32 = "bs_record_in_pause";
+    fn cam_rect(w: f64, h: f64, scale: f64, o: RawOptions, mut out: [f64]) = "bs_record_cam_rect";
+    fn nearest_corner(cx: f64, cy: f64, w: f64, h: f64) -> i32 = "bs_record_nearest_corner";
+    fn ripple(age_ms: f64, total_ms: f64, max_radius: f64, mut out: [f64]) = "bs_record_ripple";
+    fn fit(w: f64, h: f64, hevc: i32, mut out: [f64]) = "bs_record_fit";
+    fn bitrate(w: f64, h: f64, fps: i32, hevc: i32, quality: i32) -> i64 = "bs_record_bitrate";
+}
+
+/// Test rig: synthetic input for the real compositor and writer, and file readers. Not for the app.
+pub extern service Rig {
+    fn open(o: RawOptions, path: [u8], w: i32, h: i32) -> i32 = "bs_record_rig_open";
+    fn frame(rgba: [u8], w: i32, h: i32) -> i32 = "bs_record_rig_frame";
+    fn cam(rgba: [u8], w: i32, h: i32) -> i32 = "bs_record_rig_cam";
+    fn opts(o: RawOptions) = "bs_record_rig_opts";
+    fn begin(t: f64) = "bs_record_rig_begin";
+    fn cursor(x: f64, y: f64) = "bs_record_rig_cursor";
+    fn click(button: i32, x: f64, y: f64, t: f64) = "bs_record_rig_click";
+    fn keys(text: [u8], t: f64) = "bs_record_rig_keys";
+    fn pause(on: i32, t: f64) = "bs_record_rig_pause";
+    fn tick(t: f64) -> i32 = "bs_record_rig_tick";
+    fn audio(source: i32, pcm: [f32], channels: i32, rate: f64, t: f64) -> i32 = "bs_record_rig_audio";
+    fn finish(t: f64) -> f64 = "bs_record_rig_finish";
+    fn pixel(path: [u8], frame: i32, x: i32, y: i32) -> i64 = "bs_record_rig_pixel";
+    fn gif(path: [u8], mut out: [f64]) -> i32 = "bs_record_rig_gif";
+    fn frames(path: [u8]) -> i64 = "bs_record_rig_frames";
+    fn tone(path: [u8], channel: i32, hz: f64, from: f64, to: f64) -> f64 = "bs_record_rig_tone";
+    fn preview(o: RawOptions, rgba: [u8], w: i32, h: i32, px: i32, py: i32, dx: f64, dy: f64, mut out: [f64]) -> i32 = "bs_record_rig_preview";
+    fn controls(ms: i64, mut text: [u8], mut dots: [f64]) -> i64 = "bs_record_rig_controls";
+    fn window(x: f64, y: f64, w: f64, h: f64, rgb: i64) -> i64 = "bs_record_rig_window";
+    fn window_close() = "bs_record_rig_window_close";
+    fn move_controls(x: f64, y: f64) -> i32 = "bs_record_rig_move_controls";
+    fn pump(ms: i32) = "bs_record_rig_pump";
+}

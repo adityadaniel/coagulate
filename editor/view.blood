@@ -1,0 +1,294 @@
+namespace editor
+
+/// Draws the editor in the full window. Leave the top-left 84 by 40 points for the window buttons:
+/// the editor puts nothing there.
+pub fn draw(s: State, mut v: ui.View<Msg>) {
+    let w = v.width()
+    let h = v.height()
+    let size = CanvasSize {
+        w: ui.nonneg_f32(w - RAIL_W - PANEL_W).to_f64()
+        h: ui.nonneg_f32(h - TOP_H - STATUS_H).to_f64()
+    }
+    let bg = v.style(ui.Style { bg: .Some(rgb(C_PANEL)) })
+    v.col("editor", ui.Box { h: .Fill, style: bg }) { mut v =>
+        top_bar(s, mut v)
+        hairline(mut v, "l1")
+        v.row("mid", ui.Box { h: .Fill }) { mut v =>
+            rail(s, mut v)
+            stage(s, mut v, size)
+            panel(s, mut v)
+        }
+        hairline(mut v, "l2")
+        status_bar(s, mut v, size)
+        keys(s, mut v, size)
+    }
+}
+
+priv fn short_name(name: str) -> str {
+    if std.text.char_count(name) <= 34 { return name.clone() }
+    let head = std.text.floor_char_boundary(name, 18)
+    let tail = std.text.floor_char_boundary(name, name.len() - 14)
+    "${name[0..head]}…${name[tail..]}"
+}
+
+priv fn top_bar(s: State, mut v: ui.View<Msg>) {
+    let live = s.ready()
+    v.row("top", ui.Box { h: fixed(TOP_H - 1.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 88.0, right: 12.0 } }) { mut v =>
+        v.row("name", ui.Box { align: .Center }) { mut v =>
+            v.text("t", if s.name.is_empty() { "No picture" } else { short_name(s.name) }, v.style(text_style(13.0, ui.FACE_SEMIBOLD, C_TEXT)))
+        }
+        icon_button(mut v, "undo", "arrow.uturn.backward", "Undo", "⌘Z", IconLook { enabled: live && s.can_undo() }, .Undo)
+        icon_button(mut v, "redo", "arrow.uturn.forward", "Redo", "⇧⌘Z", IconLook { enabled: live && s.can_redo() }, .Redo)
+        v.spacer("g1", fixed(6.0), fixed(1.0))
+        upright(mut v, "r1")
+        v.spacer("g2", fixed(6.0), fixed(1.0))
+        icon_button(mut v, "eye", if s.doc.all_hidden() { "eye.slash" } else { "eye" }, if s.doc.all_hidden() { "Show annotations" } else { "Hide annotations" }, "\\", IconLook { enabled: live, active: s.doc.all_hidden() }, .ToggleMarks)
+        icon_button(mut v, "shield", "eye.trianglebadge.exclamationmark", "Hide sensitive info", "", IconLook { enabled: live && s.busy.is_empty() }, .Ask(.HideSensitive))
+        icon_button(mut v, "ocr", "text.viewfinder", "Copy the text in the picture", "", IconLook { enabled: live && s.busy.is_empty() }, .Ask(.Ocr))
+        v.spacer("g3", fixed(6.0), fixed(1.0))
+        upright(mut v, "r2")
+        v.spacer("g4", fixed(6.0), fixed(1.0))
+        icon_button(mut v, "pin", "pin", "Pin on the screen", "", IconLook { enabled: live }, .Ask(.Pin))
+        icon_button(mut v, "upload", "link", "Upload and copy a link", "", IconLook { enabled: live && s.busy.is_empty() }, .Ask(.Upload))
+        icon_button(mut v, "share", "square.and.arrow.up", "Share", "", IconLook { enabled: live, side: .BelowLeft }, .Ask(.Share))
+        v.spacer("g5", fixed(6.0), fixed(1.0))
+        drag_chip(mut v, live)
+        v.spacer("g6", fixed(4.0), fixed(1.0))
+        if live {
+            push_button(mut v, "copy", "doc.on.doc", "Copy", .Quiet, .Hug, .Ask(.Copy))
+            v.spacer("g7", fixed(4.0), fixed(1.0))
+            push_button(mut v, "save", "", "Save", .Strong, .Hug, .Ask(.Save))
+        }
+    }
+}
+
+/// The user drags this chip to another app. The host starts the system drag.
+priv fn drag_chip(mut v: ui.View<Msg>, live: bool) {
+    if !live { return }
+    v.stack("drag", ui.Box { w: fixed(94.0), h: fixed(30.0) }) { mut v =>
+        let id = v.scope_id()
+        let st = v.style(ui.Style {
+            radius: 8.0, border_w: 1.0, border: .Some(rgb(0x45454B)), font: font(0.1, 0), color: .Some(ui.Color.clear())
+            bg: .Some(ui.Color.clear()), hover_bg: .Some(rgba(C_TEXT, 0.06)), pressed_bg: .Some(rgba(C_TEXT, 0.12))
+        })
+        v.button_box("hit", "Drag out", .Fill, .Fill, st, .DragHint)
+        v.on_drag { ev =>
+            if ev.kind is .Move && !(ev.dx == 0.0 && ev.dy == 0.0) { .Some(.DragOut { dx: (ev.x - ev.start_x).to_f64(), dy: (ev.y - ev.start_y).to_f64() }) }
+            else if ev.kind is .End | .Cancel { .Some(.DragDone) }
+            else { .None }
+        }
+        v.row("ink", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 5.0 }) { mut v =>
+            v.decorative()
+            v.system_symbol("glyph", "hand.draw", 17.0, 13.0, 1, .Color { color: rgba(C_TEXT, 0.86) })
+            v.text("t", "Drag out", v.style(text_style(12.5, ui.FACE_MEDIUM, C_TEXT)))
+        }
+        tip(mut v, id, "Drag the picture to another app", "", 94.0, 30.0, .BelowLeft)
+    }
+}
+
+priv fn rail(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(C_PANEL)) })
+    v.col("rail", ui.Box { w: fixed(RAIL_W), h: .Fill, align: .Center, pad: ui.Insets { top: 8.0 }, style: st }) { mut v =>
+        let live = s.ready()
+        for i in 0..TOOL_COUNT {
+            let t = tool_info(i)
+            if i is 1 | 7 | 8 | 12 | 14 { v.spacer("gap${i}", fixed(1.0), fixed(9.0)) }
+            icon_button(mut v, t.name, t.symbol, t.name, t.key, IconLook { active: live && s.tool == t.tool, enabled: live, side: .Right }, .Pick(t.tool))
+        }
+    }
+}
+
+priv fn status_bar(s: State, mut v: ui.View<Msg>, size: CanvasSize) {
+    v.row("status", ui.Box { h: fixed(STATUS_H - 1.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 16.0, right: 12.0 } }) { mut v =>
+        let live = s.ready()
+        let num = v.style(ui.Style { font: font(12.0, ui.FACE_REGULAR), color: .Some(rgb(C_DIM)) })
+        v.row("info", ui.Box { align: .Center, gap: 14.0 }) { mut v =>
+            if live {
+                let f = s.frame()
+                v.text("size", "${whole(f.w)} × ${whole(f.h)} px", num)
+                if s.selection_text() is .Some(t) { v.text("sel", t, num) }
+            }
+        }
+        if live {
+            let p = s.viewport(size)
+            icon_button(mut v, "out", "minus", "Zoom out", "⌘−", IconLook { size: 24.0, glyph: 11.0, side: .Above }, .Zoom { factor: 1.0 / 1.25, size })
+            let cs = v.style(ui.Style { font: font(12.0, ui.FACE_MEDIUM), color: .Some(rgb(C_TEXT)) })
+            v.row("pct", ui.Box { w: fixed(56.0), justify: .Center }) { mut v => v.text("t", "${whole(p.zoom * 100.0)}%", cs) }
+            icon_button(mut v, "in", "plus", "Zoom in", "⌘+", IconLook { size: 24.0, glyph: 11.0, side: .Above }, .Zoom { factor: 1.25, size })
+            v.spacer("g", fixed(6.0), fixed(1.0))
+            icon_button(mut v, "one", "1.magnifyingglass", "Actual pixels", "⌘0", IconLook { size: 24.0, glyph: 12.0, side: .Above }, .ZoomTo { zoom: 1.0, size })
+            icon_button(mut v, "fit", "arrow.up.left.and.arrow.down.right", "Fit in the window", "⌘9", IconLook { size: 24.0, glyph: 11.0, side: .Above, active: s.camera is .Fit, soft: true }, .Fit)
+        }
+    }
+}
+
+priv fn whole(v: f64) -> i64 { std.f64.round(v).to_i64() }
+
+priv fn panel(s: State, mut v: ui.View<Msg>) {
+    let st = v.style(ui.Style { bg: .Some(rgb(C_PANEL)) })
+    v.col("panel", ui.Box { w: fixed(PANEL_W), h: .Fill, gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 16.0, bottom: 12.0 }, style: st }) { mut v =>
+        if !s.ready() { return }
+        let t = s.shown_tool()
+        let look = s.shown_style()
+        let info = info_of(t)
+        let picked = s.selected_count()
+        v.col("head", ui.Box { gap: 5.0 }) { mut v =>
+            v.text("t", if picked > 1 { "${picked} marks selected" } else if picked == 1 { "${info.name} selected" } else { info.name.clone() }, v.style(text_style(14.0, ui.FACE_SEMIBOLD, C_TEXT)))
+            let hs = v.style(ui.Style { font: ui.Font { line_height: 16.0, ..font(12.0, ui.FACE_REGULAR) }, color: .Some(rgb(C_DIM)) })
+            v.text_box("h", if picked > 0 { "Changes below apply to the selection. Arrow keys move it by one pixel." } else { info.hint.clone() }, .Fill, .Hug, hs)
+        }
+        if picked > 0 { arrange(mut v) }
+        let mixed = picked > 1
+        if t is .Crop && picked == 0 { crop_panel(s, mut v) }
+        if (t is .Blur | .Pixelate) && picked == 0 { push_button(mut v, "hide", "eye.trianglebadge.exclamationmark", "Hide sensitive info", .Quiet, .Fill, .Ask(.HideSensitive)) }
+        if t is .Emoji && picked < 2 { emoji_grid(s, mut v) }
+        if mixed || has_color(t) { colors(s, mut v, look.color) }
+        if mixed || has_width(t) {
+            let strong = !mixed && (t is .Blur | .Pixelate)
+            slider(mut v, "width", if strong { "Strength" } else { "Stroke" }, if strong { "${whole(look.width)}" } else { "${whole(look.width)} px" }, width_ratio(look.width), 1.0 / 40.0) { r => .Width(width_from(r)) }
+        }
+        if mixed || has_font(t) || (t is .Emoji && picked == 0) {
+            slider(mut v, "font", if t is .Step { "Badge size" } else if t is .Emoji { "Size" } else { "Text size" }, "${whole(look.font_size)} px", font_ratio(look.font_size), 1.0 / 60.0) { r => .FontSize(font_from(r)) }
+        }
+        if mixed || has_opacity(t) {
+            slider(mut v, "opacity", "Opacity", "${whole(look.opacity * 100.0)}%", (look.opacity - 0.05) / 0.95, 1.0 / 19.0) { r => .Opacity(std.f64.round((0.05 + r * 0.95) * 100.0) / 100.0) }
+        }
+        if t is .Text { switch_row(mut v, "bg", "Text background", look.text_bg, .TextBg(!look.text_bg)) }
+        if has_fill(t) { switch_row(mut v, "fill", "Solid fill", look.fill, .Fill(!look.fill)) }
+        if s.has_crop() && !(t is .Crop) {
+            caption(mut v, "cropped", "The picture is cropped. Select Crop to change it.")
+        }
+    }
+}
+
+priv fn arrange(mut v: ui.View<Msg>) {
+    v.row("arrange", ui.Box { gap: 2.0, justify: .SpaceBetween }) { mut v =>
+        let k = IconLook { size: 30.0, glyph: 13.0 }
+        icon_button(mut v, "front", "square.3.layers.3d.top.filled", "Bring to front", "⇧⌘]", k, .Order(.Front))
+        icon_button(mut v, "up", "arrow.up", "Bring forward", "⌘]", k, .Order(.Forward))
+        icon_button(mut v, "down", "arrow.down", "Send backward", "⌘[", k, .Order(.Backward))
+        icon_button(mut v, "back", "square.3.layers.3d.bottom.filled", "Send to back", "⇧⌘[", IconLook { side: .BelowLeft, ..k }, .Order(.Back))
+        icon_button(mut v, "dup", "plus.square.on.square", "Duplicate", "⌘D", IconLook { side: .BelowLeft, ..k }, .Duplicate)
+        icon_button(mut v, "del", "trash", "Delete", "⌫", IconLook { side: .BelowLeft, ..k }, .Delete)
+    }
+}
+
+priv fn colors(s: State, mut v: ui.View<Msg>, now: u32) {
+    v.col("colors", ui.Box { gap: 10.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row_at("r", row, ui.Box { justify: .SpaceBetween }) { mut v =>
+                for col in 0..6u64 {
+                    let c = SWATCHES[row * 6 + col]
+                    let ring = v.style(ui.Style {
+                        radius: 13.0, border_w: 2.0, border: .Some(if c == now { rgb(C_TEXT) } else { ui.Color.clear() })
+                        hover_border: .Some(if c == now { rgb(C_TEXT) } else { rgba(C_TEXT, 0.35) }), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(4.0)
+                    })
+                    v.col_ix(col, ui.Box { w: fixed(26.0), h: fixed(26.0), style: ring }) { mut v =>
+                        v.on_click(.Color(c))
+                        v.describe(if c == now { ui.SELECTED } else { 0 }, hex_text(c))
+                        let dot = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(c)), border_w: 1.0, border: .Some(rgba(0xFFFFFF, 0.16)) })
+                        v.rect("dot", ui.Box { w: fixed(18.0), h: fixed(18.0), style: dot })
+                    }
+                }
+            }
+        }
+        v.row("hex", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let chip = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(now)), border_w: 1.0, border: .Some(rgba(0xFFFFFF, 0.16)) })
+            v.rect("chip", ui.Box { w: fixed(28.0), h: fixed(28.0), style: chip })
+            let bad = !s.hex.value.is_empty() && parse_hex(s.hex.value) is .None
+            let fs = v.style(ui.Style {
+                radius: 6.0, bg: .Some(rgb(0x111112)), border_w: 1.0, border: .Some(rgb(if bad { C_ACCENT_HI } else { 0x3A3A3F }))
+                pad: ui.Insets.xy(9.0, 5.0), font: font(12.5, ui.FACE_MONO), color: .Some(rgb(C_TEXT)), caret_ink: .Some(rgb(C_ACCENT_HI))
+            })
+            v.text_field("field", "Custom color, hex", s.hex, ui.FieldSpec { h: fixed(28.0), font: .Some(font(12.5, ui.FACE_MONO)), style: fs }) { move change => .Hex(move change) }
+            v.on_key(.Enter, ui.Mods {}, .HexDone)
+            v.on_key(.Escape, ui.Mods {}, .HexDone)
+        }
+    }
+}
+
+priv fn emoji_grid(s: State, mut v: ui.View<Msg>) {
+    let now = s.shown_emoji()
+    v.col("emoji", ui.Box { gap: 4.0 }) { mut v =>
+        for row in 0..5u64 {
+            v.row_at("r", row, ui.Box { justify: .SpaceBetween }) { mut v =>
+                for col in 0..6u64 {
+                    let e = EMOJI[row * 6 + col]
+                    let on = e == now
+                    let st = v.style(ui.Style {
+                        radius: 7.0, bg: .Some(if on { rgb(C_ACCENT) } else { ui.Color.clear() }), hover_bg: .Some(if on { rgb(0xAD3238) } else { rgba(C_TEXT, 0.08) })
+                    })
+                    v.row_ix(col, ui.Box { w: fixed(32.0), h: fixed(32.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                        v.on_click(.Emoji(e.clone()))
+                        v.describe(if on { ui.SELECTED } else { 0 }, e)
+                        v.icon("i", e, ui.Size { w: 28.0, h: 28.0 }, ui.IconSpec { kind: .Emoji, pt_size: 23.0, tint: .Native {} })
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn crop_panel(s: State, mut v: ui.View<Msg>) {
+    v.col("crop", ui.Box { gap: 10.0 }) { mut v =>
+        match s.doc.crop() {
+            .Some(r) => {
+                caption(mut v, "size", "New size: ${whole(r.w)} × ${whole(r.h)} px")
+                v.row("go", ui.Box { gap: 8.0 }) { mut v =>
+                    push_button(mut v, "cancel", "", "Cancel", .Quiet, .Fill, .Escape)
+                    push_button(mut v, "apply", "", "Apply crop", .Strong, .Fill, .CropApply)
+                }
+            }
+            .None => caption(mut v, "size", "No crop area.")
+        }
+        if s.crop_before.is_some() && s.has_crop() { push_button(mut v, "clear", "", "Remove the crop", .Quiet, .Fill, .CropClear) }
+    }
+}
+
+priv fn cmd() -> ui.Mods { ui.Mods { cmd: true } }
+priv fn cmd_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
+
+priv fn keys(s: State, mut v: ui.View<Msg>, size: CanvasSize) {
+    v.key(.Char { ch: 'w' }, cmd(), .Ask(.Close))
+    if !s.ready() { return }
+    v.key(.Escape, ui.Mods {}, .Escape)
+    v.key(.Space, ui.Mods {}, .SpaceDown { canvas: v.scope_id().child("mid").child("stage").child("canvas") })
+    v.key(.Char { ch: 'z' }, cmd(), .Undo)
+    v.key(.Char { ch: 'z' }, cmd_shift(), .Redo)
+    v.key(.Char { ch: 'c' }, cmd(), .Ask(.Copy))
+    v.key(.Char { ch: 's' }, cmd(), .Ask(.Save))
+    v.key(.Char { ch: 's' }, cmd_shift(), .Ask(.SaveAs))
+    v.key(.Char { ch: 'a' }, cmd(), .SelectAll)
+    v.key(.Char { ch: 'd' }, cmd(), .Duplicate)
+    v.key(.Backspace, ui.Mods {}, .Delete)
+    v.key(.Delete, ui.Mods {}, .Delete)
+    v.key(.Char { ch: ']' }, cmd(), .Order(.Forward))
+    v.key(.Char { ch: '[' }, cmd(), .Order(.Backward))
+    v.key(.Char { ch: ']' }, cmd_shift(), .Order(.Front))
+    v.key(.Char { ch: '[' }, cmd_shift(), .Order(.Back))
+    v.key(.Char { ch: '}' }, cmd_shift(), .Order(.Front))
+    v.key(.Char { ch: '{' }, cmd_shift(), .Order(.Back))
+    v.key(.Char { ch: '=' }, cmd(), .Zoom { factor: 1.25, size })
+    v.key(.Char { ch: '+' }, cmd(), .Zoom { factor: 1.25, size })
+    v.key(.Char { ch: '+' }, cmd_shift(), .Zoom { factor: 1.25, size })
+    v.key(.Char { ch: '-' }, cmd(), .Zoom { factor: 0.8, size })
+    v.key(.Char { ch: '0' }, cmd(), .ZoomTo { zoom: 1.0, size })
+    v.key(.Char { ch: '9' }, cmd(), .Fit)
+    v.key(.Char { ch: '\\' }, ui.Mods {}, .ToggleMarks)
+    if s.tool is .Crop { v.key(.Enter, ui.Mods {}, .CropApply) }
+    if s.selected_count() > 0 {
+        let big = ui.Mods { shift: true }
+        v.key(.Left, ui.Mods {}, .Nudge { dx: -1.0, dy: 0.0 })
+        v.key(.Right, ui.Mods {}, .Nudge { dx: 1.0, dy: 0.0 })
+        v.key(.Up, ui.Mods {}, .Nudge { dx: 0.0, dy: -1.0 })
+        v.key(.Down, ui.Mods {}, .Nudge { dx: 0.0, dy: 1.0 })
+        v.key(.Left, big, .Nudge { dx: -10.0, dy: 0.0 })
+        v.key(.Right, big, .Nudge { dx: 10.0, dy: 0.0 })
+        v.key(.Up, big, .Nudge { dx: 0.0, dy: -10.0 })
+        v.key(.Down, big, .Nudge { dx: 0.0, dy: 10.0 })
+    }
+    for i in 0..TOOL_COUNT {
+        let t = tool_info(i)
+        v.key(.Char { ch: t.key.byte(0).to_u32() + 32 }, ui.Mods {}, .Pick(t.tool))
+    }
+}

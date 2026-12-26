@@ -1,0 +1,252 @@
+namespace editor
+
+/// The area with the picture. The picture is `raster` output; the canvas adds only handles and guides.
+priv fn stage(s: State, mut v: ui.View<Msg>, size: CanvasSize) {
+    let w = size.w.to_f32()
+    let h = size.h.to_f32()
+    let bg = v.style(ui.Style { bg: .Some(rgb(C_BG)), clip_children: true })
+    v.stack("stage", ui.Box { w: fixed(w), h: fixed(h), style: bg }) { mut v =>
+        if !s.ready() {
+            no_picture(s, mut v)
+            return
+        }
+        let p = s.viewport(size)
+        let field = typing_id(v.scope_id())
+        v.stack("canvas", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            let f = s.frame()
+            let edge = v.style(ui.Style { bg: .Some(rgb(0x1C1C1E)), shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.45 })
+            place(mut v, "back", 0, p.ox, p.oy, w, h) { mut v =>
+                v.rect("r", ui.Box { w: fixed((f.w * p.k).to_f32()), h: fixed((f.h * p.k).to_f32()), style: edge })
+            }
+            let t = s.texture
+            if t.w > 0 && t.h > 0 {
+                let kx = f.w * p.k / t.w.to_f64()
+                let ky = f.h * p.k / t.h.to_f64()
+                for i in 0..t.tiles.len() {
+                    let tile = t.tiles[i]
+                    let y = p.oy + tile.top.to_f64() * ky
+                    let th = tile.rows.to_f64() * ky
+                    if y > size.h || y + th < 0.0 { continue }
+                    place(mut v, "tile", i, p.ox, y, w, h) { mut v =>
+                        v.image("i", ui.Size { w: (t.w.to_f64() * kx).to_f32(), h: th.to_f32() }, tile.image)
+                    }
+                }
+            }
+            v.canvas_static("marks", ui.Size { w, h }) { mut c => marks(s, p, size, mut c) }
+        }
+        v.on_input { move e => canvas_event(s, move e, size, field) }
+        if s.typing is .Some(t) { typing_field(s, t, mut v, p) }
+        if s.is_exposed() { exposed_warning(mut v) }
+        message(s, mut v)
+    }
+}
+
+/// Puts a child at `(x, y)` in an area of `w` by `h` points. The place can be outside the area:
+/// padding cannot be negative, so a larger box in the center moves the child to the left or up.
+priv fn place(mut v: ui.View<Msg>, name: str, ix: u64, x: f64, y: f64, w: f32, h: f32, body: (mut ui.View<Msg>) -> ()) {
+    let left = std.num.min(x, 0.0).to_f32()
+    let top = std.num.min(y, 0.0).to_f32()
+    v.row_at(name, ix, ui.Box { w: fixed(w), h: fixed(h), align: .Center, justify: .Center }) { mut v =>
+        v.col("in", ui.Box { w: fixed(w - 2.0 * left), h: fixed(h - 2.0 * top), pad: ui.Insets { left: ui.nonneg_f32(x.to_f32()), top: ui.nonneg_f32(y.to_f32()) } }) { mut v => body(mut v) }
+    }
+}
+
+priv fn canvas_event(s: State, move e: ui.InputEvent, size: CanvasSize, key: ui.Id) -> ui.Reply<Msg> {
+    let at = Spot { x: e.x.to_f64(), y: e.y.to_f64() }
+    let mods = annotate.Mods { shift: e.mods.shift, alt: e.mods.opt }
+    match e.kind {
+        .Down { button, clicks } => if button is .Left { .Send(.Press { at, clicks, mods, size, key }) } else { .Pass }
+        .Move => {
+            if s.doc.is_dragging() || s.grab.is_some() { .Send(.DragTo { at, mods, size }) }
+            else if s.tool is .Highlight || s.hover.is_some() { .Send(.Hover { at, size }) }
+            else { .Pass }
+        }
+        .Up { button } => if button is .Left { .Send(.Release { at, mods, size, key }) } else { .Pass }
+        .Cancel => .Send(.PointerLost)
+        .Wheel { dx, dy, precise } => {
+            // A mouse wheel gives lines, a trackpad gives points.
+            let m: f64 = if precise { 1.0 } else { 12.0 }
+            .Send(.Wheel { at, dx: dx.to_f64() * m, dy: dy.to_f64() * m, zoom: e.mods.cmd, size })
+        }
+        .Key { key: k, .. } => if k is .Space { .Send(.Space(true)) } else { .Pass }
+        .KeyUp { key: k } => if k is .Space { .Send(.Space(false)) } else { .Pass }
+        .Blur => if s.space { .Send(.Space(false)) } else { .Pass }
+        _ => .Pass
+    }
+}
+
+/// The text field on the picture. It has the same font, size, color and place as the painted text.
+priv fn typing_field(s: State, t: Typing, mut v: ui.View<Msg>, p: Viewport) {
+    let .Some(l) = s.doc.layer(t.id) else { return }
+    let .Text { rect, .. } = l.shape else { return }
+    let f = s.frame()
+    let (x, y) = p.to_view(rect.x - f.x, rect.y - f.y)
+    let pt = (l.style.font_size * p.k).to_f32()
+    let pad = annotate.text_padding(l.style.font_size) * p.k
+    let ink = if l.style.text_bg { annotate.contrast_color(l.style.color) } else { l.style.color }
+    let lines = t.field.value.split(BREAK_MARK).len().to_f64()
+    let line_h = rect.h * p.k - pad * 2.0
+    // One row in the field; the box still shows the full height of the text.
+    let h = std.num.max(line_h / lines + pad * 2.0, 22.0)
+    // The field is one line, so it must hold all text side by side.
+    let plain = v.measure_text(t.field.value, font(pt, ui.FACE_REGULAR)).to_f64()
+    // The system font changes its spacing with the size. Use the spacing of the painted text.
+    let count = std.text.char_count(t.field.value).to_f64()
+    let gap = if lines == 1.0 && count > 0.0 && plain > 0.0 { std.num.clamp((rect.w * p.k - pad * 2.0 - plain) / count, -0.08 * pt.to_f64(), 0.08 * pt.to_f64()) } else { 0.0 }
+    let face = ui.Font { letter_spacing: gap.to_f32(), ..font(pt, ui.FACE_REGULAR) }
+    let wide = plain + gap * count
+    let w = std.num.max(wide + pad * 2.0 + pt.to_f64() * 0.6, 60.0)
+    let st = v.style(ui.Style {
+        radius: 3.0, border_w: 1.0, border: .Some(rgb(C_ACCENT_HI)), font: face, color: .Some(rgb(ink)), caret_ink: .Some(rgb(ink))
+        bg: .Some(if l.style.text_bg { rgb(l.style.color) } else { rgba(if annotate.contrast_color(ink) == 0 { 0x000000 } else { 0xFFFFFF }, 0.12) })
+        pad: ui.Insets { left: pad.to_f32(), right: pad.to_f32(), top: 0.0, bottom: 0.0 }
+    })
+    v.col("typing", ui.Box { w: .Hug, h: .Hug, pad: ui.Insets { left: ui.nonneg_f32(x.to_f32()), top: ui.nonneg_f32(y.to_f32()) } }) { mut v =>
+        v.text_field("field", "Text on the picture", t.field, ui.FieldSpec { w: fixed(w.to_f32()), h: fixed(h.to_f32()), font: .Some(face), style: st }) { move change => .Typed(move change) }
+        v.on_key(.Enter, ui.Mods {}, .TypedDone)
+        v.on_key(.Enter, ui.Mods { shift: true }, .TypedLine)
+        v.on_key(.Escape, ui.Mods {}, .TypedDone)
+    }
+}
+
+priv fn pt(x: f64, y: f64) -> ui.canvas.Pt { ui.canvas.Pt.new(x.to_f32(), y.to_f32()) }
+
+priv fn outline(mut c: ui.canvas.Ctx, x: f64, y: f64, w: f64, h: f64, st: ui.canvas.StrokeStyle) {
+    c.line(pt(x, y), pt(x + w, y), st)
+    c.line(pt(x + w, y), pt(x + w, y + h), st)
+    c.line(pt(x + w, y + h), pt(x, y + h), st)
+    c.line(pt(x, y + h), pt(x, y), st)
+}
+
+priv fn block(mut c: ui.canvas.Ctx, x: f64, y: f64, w: f64, h: f64, ink: ui.Color) {
+    if w <= 0.0 || h <= 0.0 { return }
+    // One wide line: two triangles would show a seam on the diagonal.
+    c.line(pt(x, y + h / 2.0), pt(x + w, y + h / 2.0), ui.canvas.StrokeStyle { width: h.to_f32(), ink })
+}
+
+priv fn knob(mut c: ui.canvas.Ctx, x: f64, y: f64) {
+    let a = pt(x, y)
+    let b = pt(x + 0.01, y)
+    c.line(a, b, ui.canvas.StrokeStyle { width: 11.0, ink: rgba(0x000000, 0.35), caps: ui.CAP_ROUND })
+    c.line(a, b, ui.canvas.StrokeStyle { width: 9.5, ink: rgb(0xFFFFFF), caps: ui.CAP_ROUND })
+    c.line(a, b, ui.canvas.StrokeStyle { width: 6.0, ink: rgb(0xB5383E), caps: ui.CAP_ROUND })
+}
+
+/// Selection outlines, handles, the selection box, the crop area and the control below the pointer.
+priv fn marks(s: State, p: Viewport, size: CanvasSize, mut c: ui.canvas.Ctx) {
+    let f = s.frame()
+    c.set_clip(ui.Rect.new(0.0, 0.0, size.w.to_f32(), size.h.to_f32()))
+    if s.tool is .Crop { crop_marks(s, p, mut c); return }
+    let dark = ui.canvas.StrokeStyle { width: 2.0, ink: rgba(0x000000, 0.3) }
+    let line = ui.canvas.StrokeStyle { width: 1.0, ink: rgb(C_ACCENT_HI) }
+    if s.hover is .Some(at) {
+        if s.doc.snap_rect(at) is .Some(r) {
+            let (x, y) = p.to_view(r.x - f.x, r.y - f.y)
+            block(mut c, x, y, r.w * p.k, r.h * p.k, rgba(s.doc.highlight_color, 0.22))
+            outline(mut c, x, y, r.w * p.k, r.h * p.k, dark)
+            outline(mut c, x, y, r.w * p.k, r.h * p.k, line)
+        }
+    }
+    if s.typing.is_some() { return }
+    let o = s.doc.overlay()
+    // An arrow and a line show their two ends. A box around them would only hide the picture.
+    let bare = s.selected_count() == 1 && s.shown_tool() is .Arrow | .Line
+    for r in o.outlines {
+        if bare { break }
+        let (x, y) = p.to_view(r.x - f.x, r.y - f.y)
+        outline(mut c, x, y, r.w * p.k, r.h * p.k, dark)
+        outline(mut c, x, y, r.w * p.k, r.h * p.k, line)
+    }
+    for q in o.handles {
+        let (x, y) = p.to_view(q.at.x - f.x, q.at.y - f.y)
+        knob(mut c, x, y)
+    }
+    if o.marquee is .Some(r) {
+        let (x, y) = p.to_view(r.x - f.x, r.y - f.y)
+        block(mut c, x, y, r.w * p.k, r.h * p.k, rgba(C_ACCENT_HI, 0.14))
+        outline(mut c, x, y, r.w * p.k, r.h * p.k, line)
+    }
+}
+
+priv fn crop_marks(s: State, p: Viewport, mut c: ui.canvas.Ctx) {
+    let (x0, y0) = p.to_view(0.0, 0.0)
+    let (x1, y1) = p.to_view(s.doc.w, s.doc.h)
+    let shade = rgba(0x000000, 0.78)
+    let .Some(r) = s.doc.crop() else {
+        let edge = ui.canvas.StrokeStyle { width: 1.0, ink: rgba(0xFFFFFF, 0.5), dash_period: 8.0, dash_duty: 0.5 }
+        outline(mut c, x0, y0, x1 - x0, y1 - y0, edge)
+        return
+    }
+    let (x, y) = p.to_view(r.x, r.y)
+    let w = r.w * p.k
+    let h = r.h * p.k
+    block(mut c, x0, y0, x1 - x0, y - y0, shade)
+    block(mut c, x0, y + h, x1 - x0, y1 - y - h, shade)
+    block(mut c, x0, y, x - x0, h, shade)
+    block(mut c, x + w, y, x1 - x - w, h, shade)
+    let thin = ui.canvas.StrokeStyle { width: 1.0, ink: rgba(0xFFFFFF, 0.28) }
+    for i in 1..3u64 {
+        let t = i.to_f64() / 3.0
+        c.line(pt(x + w * t, y), pt(x + w * t, y + h), thin)
+        c.line(pt(x, y + h * t), pt(x + w, y + h * t), thin)
+    }
+    outline(mut c, x, y, w, h, ui.canvas.StrokeStyle { width: 1.5, ink: rgb(0xFFFFFF) })
+    for q in s.doc.crop_handles() {
+        let (hx, hy) = p.to_view(q.at.x, q.at.y)
+        knob(mut c, hx, hy)
+    }
+}
+
+/// The empty state and the load error.
+priv fn no_picture(s: State, mut v: ui.View<Msg>) {
+    let bad = !s.error.is_empty()
+    v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 8.0 }) { mut v =>
+        v.system_symbol("glyph", if bad { "exclamationmark.triangle" } else { "photo" }, 44.0, 32.0, 0, .Color { color: rgb(if bad { C_WARN } else { 0x5A5A60 }) })
+        v.spacer("gap", fixed(1.0), fixed(2.0))
+        v.text("t", if bad { "This picture did not open" } else { "No picture to edit" }, v.style(text_style(15.0, ui.FACE_SEMIBOLD, C_TEXT)))
+        let hs = v.style(ui.Style { font: ui.Font { line_height: 18.0, ..ui.Font.aligned(12.5, ui.FACE_REGULAR, .Center) }, color: .Some(rgb(C_DIM)), text_align: .Some(.Center) })
+        v.text_box("h", if bad { s.error.clone() } else { "Make a capture, or open one from the history." }, fixed(380.0), .Hug, hs)
+        if bad {
+            v.spacer("gap2", fixed(1.0), fixed(6.0))
+            push_button(mut v, "close", "", "Close", .Quiet, .Hug, .Ask(.Close))
+        }
+    }
+}
+
+/// Stays on the canvas while the hidden annotations include a blur or a pixelate mark.
+priv fn exposed_warning(mut v: ui.View<Msg>) {
+    v.col("exposed", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { top: 14.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(0x3A2A16)), border_w: 1.0, border: .Some(rgb(0x8A6430)), radius: 10.0
+            pad: ui.Insets { left: 13.0, right: 7.0, top: 7.0, bottom: 7.0 }, shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.45
+        })
+        v.row("pill", ui.Box { w: .Hug, h: .Hug, gap: 10.0, align: .Center, style: st }) { mut v =>
+            v.system_symbol("glyph", "exclamationmark.triangle.fill", 18.0, 14.0, 1, .Color { color: rgb(C_WARN) })
+            v.text("t", "Blur is off. Copies and files show the private parts.", v.style(text_style(12.5, ui.FACE_MEDIUM, C_TEXT)))
+            push_button(mut v, "show", "", "Turn on", .Quiet, .Hug, .ToggleMarks)
+        }
+    }
+}
+
+/// The busy text or the last message, at the bottom of the canvas.
+priv fn message(s: State, mut v: ui.View<Msg>) {
+    let busy = !s.busy.is_empty()
+    let text = if busy { s.busy.clone() } else if s.note is .Some(n) { n.text.clone() } else { return }
+    let bad = if s.note is .Some(n) { !busy && n.tone is .Bad } else { false }
+    v.col("message", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { bottom: 18.0 } }) { mut v =>
+        let st = v.style(ui.Style {
+            bg: .Some(rgb(0x2B2B2F)), border_w: 1.0, border: .Some(rgb(if bad { 0x7A4A2A } else { 0x424248 })), radius: 10.0
+            pad: ui.Insets.xy(13.0, 8.0), shadow_blur: 16.0, shadow_dy: 4.0, shadow_alpha: 0.45, fade_enter: true, fade_exit: true, enter_dy: 6.0
+        })
+        v.row("pill", ui.Box { w: .Hug, h: .Hug, max_w: 460.0, gap: 9.0, align: .Center, style: st }) { mut v =>
+            if busy {
+                v.canvas("spin", ui.Size { w: 14.0, h: 14.0 }) { mut c, _t =>
+                    c.arc(ui.canvas.Pt.new(7.0, 7.0), 5.5, 0.0, 4.4, ui.canvas.StrokeStyle { width: 1.8, ink: rgb(C_ACCENT_HI), caps: ui.CAP_ROUND, drift: .Spin { rad_per_s: 6.0 } })
+                }
+            } else {
+                v.system_symbol("glyph", if bad { "exclamationmark.triangle.fill" } else { "checkmark.circle.fill" }, 16.0, 13.0, 1, .Color { color: rgb(if bad { C_WARN } else { 0x8FC29B }) })
+            }
+            v.text("t", text, v.style(text_style(12.5, ui.FACE_MEDIUM, C_TEXT)))
+        }
+    }
+}

@@ -1,0 +1,79 @@
+namespace annotate
+
+/// The operations that paint one layer. `number` is the text of a step badge.
+/// A shape without a size paints nothing. The hidden flag has no effect here.
+pub fn Layer.draw_ops(l: Layer, number: u64) -> Vec<DrawOp> {
+    let s = l.style
+    let out: Vec<DrawOp> = []
+    if s.opacity <= 0.0 { return out }
+    let color = s.color
+    let opacity = s.opacity
+    let width = s.width
+    let empty = l.bounds().w <= 0.0 && l.bounds().h <= 0.0
+    let flat = l.bounds().w <= 0.0 || l.bounds().h <= 0.0
+    match l.shape {
+        .Arrow { a, b } => if !empty { out.push(.Arrow { outline: arrow_outline(a, b, width), color, opacity }) },
+        .Line { a, b } => if !empty { out.push(.StrokePath { points: [a, b], width, color, opacity }) },
+        .Pen { points } => if points.len() > 0 { out.push(.StrokePath { points: smooth_path(points), width, color, opacity }) },
+        .Rect { rect } => if !flat { out.push(box_op(rect, 0.0, s)) },
+        .RoundRect { rect, radius } => if !flat { out.push(box_op(rect, radius, s)) },
+        .Ellipse { rect } => if !flat {
+            if s.fill { out.push(.FillEllipse { rect, color, opacity }) } else { out.push(.StrokeEllipse { rect, width, color, opacity }) }
+        },
+        .Blur { rect } => if !flat { out.push(.Blur { rect, radius: blur_radius(s), opacity }) },
+        .Pixelate { rect } => if !flat { out.push(.Pixelate { rect, block: pixel_block(s), opacity }) },
+        .Highlight { rect } => if !flat { out.push(.Highlight { rect, color, opacity }) },
+        .Text { rect, text } => if !text.is_empty() {
+            let pad = text_padding(s.font_size)
+            out.push(.Text {
+                rect, at: Point { x: rect.x + pad, y: rect.y + pad }, text: text.clone(), font_size: s.font_size,
+                line_height: s.font_size * LINE_HEIGHT, color: if s.text_bg { contrast_color(color) } else { color },
+                background: if s.text_bg { Option.Some(color) } else { .None }, radius: pad, opacity
+            })
+        },
+        .Magnifier { source, radius, lens, zoom } => if radius > 0.0 {
+            out.push(.Magnifier { source, source_radius: radius, lens, lens_radius: radius * zoom, zoom, width, color, opacity })
+        },
+        .Step { center } => {
+            let text = "$number"
+            let radius = step_radius(s)
+            // Long numbers get a smaller font so that they stay in the circle.
+            let font = s.font_size * (if text.len() <= 1 { 1.0 } else if text.len() == 2 { 0.85 } else { 2.0 / text.len().to_f64() })
+            out.push(.Step { center, radius, text, font_size: font, color, text_color: contrast_color(color), opacity })
+        },
+        .Emoji { rect, text } => if !flat && !text.is_empty() { out.push(.Emoji { rect, text: text.clone(), opacity }) },
+    }
+    out
+}
+
+priv fn box_op(rect: Rect, radius: f64, s: Style) -> DrawOp {
+    let r = std.f64.min(radius, std.f64.min(rect.w, rect.h) / 2.0)
+    if s.fill { return .FillRect { rect, radius: r, color: s.color, opacity: s.opacity } }
+    .StrokeRect { rect, radius: r, width: s.width, color: s.color, opacity: s.opacity }
+}
+
+/// All visible layers in paint order. The crop is not applied: render, then crop to `export_rect`.
+pub fn Document.draw_ops(d: Document) -> Vec<DrawOp> { d.draw_ops_without(0) }
+
+/// The same, without the layer `skip`: for use while a text field on the screen shows that layer.
+pub fn Document.draw_ops_without(d: Document, skip: u64) -> Vec<DrawOp> {
+    let out: Vec<DrawOp> = []
+    for l in d.now.layers {
+        if l.id == skip || !d.is_visible(l) { continue }
+        out.append_move(l.draw_ops(d.step_number(l.id) ?? 0))
+    }
+    out
+}
+
+/// The outlines and handles of the selection.
+pub fn Document.overlay(d: Document) -> Overlay {
+    let outlines: Vec<Rect> = []
+    let handles: Vec<HandlePoint> = []
+    for id in d.selected {
+        let .Some(i) = index_of(d, id) else { continue }
+        if !d.is_visible(d.now.layers[i]) { continue }
+        outlines.push(d.now.layers[i].bounds())
+        if d.selected.len() == 1 { handles = d.now.layers[i].handles() }
+    }
+    Overlay { outlines, handles, marquee: d.marquee() }
+}

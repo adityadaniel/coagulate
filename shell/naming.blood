@@ -1,0 +1,107 @@
+namespace shell
+
+/// The values for a file name. Use `now` for the local time.
+pub struct NameParts {
+    pub app: str = ""
+    pub mode: str = ""
+    pub n: u64 = 1
+    pub w: u64 = 0
+    pub h: u64 = 0
+    pub when: std.time.DateTime
+}
+
+/// The local date and time.
+pub fn now() -> std.time.DateTime needs { std.sys.Clock } fails { std.sys.IoError } { std.time.local(std.sys.Clock.wall())? }
+
+fn two(n: u64) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, n, 2, std.text.Char('0'))
+    out
+}
+
+/// `2026-12-26`
+pub fn date_text(t: std.time.DateTime) -> str {
+    let out = ""
+    std.text.push_u64_pad_start(mut out, std.num.max(t.date.year, 0).to_u64(), 4, std.text.Char('0'))
+    out.push("-${two(t.date.month.to_u64())}-${two(t.date.day.to_u64())}")
+    out
+}
+
+/// `19.04.09`. A colon is not good in a file name.
+pub fn time_text(t: std.time.DateTime) -> str {
+    "${two(t.time.hour.to_u64())}.${two(t.time.minute.to_u64())}.${two(t.time.second.to_u64())}"
+}
+
+/// Fills `{date} {time} {app} {mode} {n} {w} {h}` and makes the result a safe file name, without
+/// an extension. An unknown token stays as text. Token values are not read for tokens again.
+pub fn file_name(template: str, parts: NameParts) -> str {
+    let out = ""
+    let at = 0u64
+    while at < template.len() {
+        let open = template.find_from("{", at) ?? template.len()
+        out.push(template[at..open])
+        if open == template.len() { break }
+        let close = template.find_from("}", open) ?? template.len()
+        if close == template.len() { out.push(template[open..template.len()]); break }
+        let token = template[open + 1..close].clone()
+        match token {
+            "date" => out.push(date_text(parts.when))
+            "time" => out.push(time_text(parts.when))
+            "app" => if parts.app.is_empty() { out.push("Screen") } else { out.push(parts.app) }
+            "mode" => if parts.mode.is_empty() { out.push("capture") } else { out.push(parts.mode) }
+            "n" => out.push("${parts.n}")
+            "w" => out.push("${parts.w}")
+            "h" => out.push("${parts.h}")
+            _ => { out.push("{"); at = open + 1; continue }
+        }
+        at = close + 1
+    }
+    safe_name(out)
+}
+
+/// Changes characters that are bad in file names, removes dots and spaces at the ends, and limits the length.
+pub fn safe_name(name: str) -> str {
+    let out = ""
+    let space = false
+    for c in name.chars() {
+        if c < 32 || c == 127 || c == ' ' {
+            if !space { out.push(" ") }
+            space = true
+            continue
+        }
+        space = false
+        match c {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push("-")
+            _ => std.text.push_scalar(mut out, c)
+        }
+    }
+    let cut = out.floor_char_boundary(std.num.min(out.len(), 200))
+    let trimmed = std.text.trim_matches(out[0..cut].clone(), ". ")
+    if trimmed.is_empty() { "Capture" } else { trimmed }
+}
+
+/// A path in `dir` that is free: `name.png`, then `name 2.png`, and so on.
+pub fn unique_path(dir: str, stem: str, ext: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let first = std.path.join(dir, "${stem}.${ext}")
+    if !taken(first)? { return first }
+    let n = 2u64
+    while taken(std.path.join(dir, "${stem} ${n}.${ext}"))? { n += 1 }
+    std.path.join(dir, "${stem} ${n}.${ext}")
+}
+
+/// A symbolic link to a missing file also uses the name.
+fn taken(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    match try std.sys.Fs.lstat(path) {
+        .Ok(_) => true
+        .Err(e) => if e.kind is .NotFound { false } else { fail e.clone() }
+    }
+}
+
+/// Makes the save folder and returns a free path in it for the next file. When the template has
+/// `{n}`, it uses `next_number` and adds one: save the settings after it.
+pub fn Settings.next_path(mut s: Settings, dir: str, parts: NameParts, ext: str) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(dir)?
+    let stem = file_name(s.naming, NameParts { app: parts.app.clone(), mode: parts.mode.clone(), n: s.next_number, w: parts.w, h: parts.h, when: parts.when })
+    if s.naming.contains("{n}") { s.next_number += 1 }
+    unique_path(dir, stem, ext)?
+}

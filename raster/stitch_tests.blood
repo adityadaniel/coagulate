@@ -1,0 +1,150 @@
+namespace raster
+
+priv fn paint_box(mut img: Image, x: u64, y: u64, w: u64, h: u64, rgb: u32) {
+    for r in y..std.num.min(y + h, img.h) {
+        for c in x..std.num.min(x + w, img.w) {
+            let i = (r * img.w + c) * 4
+            img.rgba[i] = (rgb >> 16).to_u8()
+            img.rgba[i + 1] = (rgb >> 8).to_u8()
+            img.rgba[i + 2] = rgb.to_u8()
+        }
+    }
+}
+
+/// A repeatable random number.
+priv fn roll(mut seed: u64, below: u64) -> u64 {
+    seed = (seed * 1103515245 + 12345) % 2147483648
+    (seed >> 8) % below
+}
+
+/// A white page with lines of small dark marks, some wide gaps and some pictures.
+priv fn long_page(w: u64, h: u64, start: u64) -> Image {
+    let img = Image.filled(w, h, 0xFFFFFF, 255u8)
+    let seed = start
+    let y: u64 = 6
+    while y + 20 < h {
+        let kind = roll(mut seed, 12)
+        if kind == 0 { y = y + 60 + roll(mut seed, 60) }
+        if kind == 1 {
+            paint_box(mut img, 40 + roll(mut seed, 60), y, 220, 70, roll(mut seed, 0xFFFFFF).to_u32())
+            y = y + 84
+        }
+        let x: u64 = 20
+        let end = w / 2 + roll(mut seed, w / 2 - 60)
+        while x < end {
+            let mw = 2 + roll(mut seed, 7)
+            let mh = 5 + roll(mut seed, 9)
+            paint_box(mut img, x, y + 14 - mh, mw, mh, 0x202020)
+            x = x + mw + 2 + roll(mut seed, 6)
+        }
+        y = y + 22
+    }
+    img
+}
+
+/// What a window shows at scroll position `at`: a fixed header and footer, and a moving scroll bar.
+priv fn view_at(page: Image, at: u64, tall: u64, head: u64, foot: u64, bar: bool) -> Image fails { Error } {
+    let v = crop(page, annotate.Rect { x: 0.0, y: at.to_f64(), w: page.w.to_f64(), h: tall.to_f64() })?
+    if head > 0 {
+        paint_box(mut v, 0, 0, page.w, head, 0x2B4C7E)
+        paint_box(mut v, 20, head / 3, 90, head / 3, 0xFFFFFF)
+        paint_box(mut v, page.w / 2, head / 3, 40, head / 3, 0xFFD166)
+    }
+    if foot > 0 {
+        paint_box(mut v, 0, tall - foot, page.w, foot, 0xEEEEEE)
+        paint_box(mut v, 30, tall - foot + 8, 120, foot - 16, 0x444444)
+    }
+    if bar { paint_box(mut v, page.w - 10, at * tall / page.h, 7, tall * tall / page.h, 0x808080) }
+    v
+}
+
+test "overlapping frames join back to the original page" (seed: u64) {
+    let page = long_page(420, 2600, seed + 1)
+    let frames: Vec<Image> = []
+    // Uneven steps, and one frame that did not move.
+    for at in [0u64, 310, 640, 640, 1015, 1052, 1500, 1900] { frames.push(view_at(page, at, 700, 0, 0, false)?) }
+    let got = stitch_vertical(frames)?
+    assert (got.w, got.h) == (420, 2600)
+    assert worst(got, page) == 0
+}
+
+test "a fixed header and footer appear once" (seed: u64) {
+    let page = long_page(420, 2600, seed + 50)
+    let frames: Vec<Image> = []
+    for at in [0u64, 330, 700, 1100, 1480, 1900] { frames.push(view_at(page, at, 700, 64, 40, false)?) }
+    let got = stitch_vertical(frames)?
+    // The same page with the header at its top and the footer at its bottom.
+    let want = view_at(page, 0, 2600, 64, 40, false)?
+    let first = view_at(page, 0, 700, 64, 40, false)?
+    for i in 0..420 * 64 * 4u64 { want.rgba[i] = first.rgba[i] }
+    assert got.h == 2600
+    assert worst(got, want) == 0
+}
+
+test "a scroll bar does not change the join" (seed: u64) {
+    let page = long_page(420, 2200, seed + 90)
+    let frames: Vec<Image> = []
+    for at in [0u64, 250, 600, 1000, 1500] { frames.push(view_at(page, at, 700, 50, 0, true)?) }
+    let got = stitch_vertical(frames)?
+    assert got.h == 2200
+    let inner = annotate.Rect { x: 0.0, y: 50.0, w: 405.0, h: 2150.0 }
+    assert worst(crop(got, inner)?, crop(page, inner)?) == 0
+}
+
+test "a fixed side bar does not hide the scroll" {
+    let page = long_page(600, 2000, 7)
+    let side = long_page(600, 600, 99)
+    let frames: Vec<Image> = []
+    for at in [0u64, 280, 600] {
+        let v = view_at(page, at, 600, 0, 0, false)?
+        for y in 0..600u64 { for i in 0..200 * 4u64 { v.rgba[y * 2400 + i] = side.rgba[y * 2400 + i] } }
+        frames.push(v)
+    }
+    assert find_shift(frames[0], frames[1]) == .Moved { rows: 280 }
+    assert find_shift(frames[1], frames[2]) == .Moved { rows: 320 }
+    assert stitch_vertical(frames)?.h == 1200
+}
+
+@timeout(ms: 60000)
+test "frames with no common part give an error" (seed: u64) {
+    let page = long_page(420, 3000, seed + 10)
+    let a = view_at(page, 0, 700, 60, 0, false)?
+    let b = view_at(page, 1400, 700, 60, 0, false)?
+    assert find_shift(a, b) == .Lost
+    for at in 0..8u64 { assert find_shift(a, view_at(page, 1300 + at * 137, 700, 60, 0, false)?) == .Lost }
+    assert (try stitch_vertical([a.clone(), b.clone()])).err() is .Some(.NoOverlap { frame: 1 })
+    // The joiner keeps the good part.
+    let s = Stitcher.new()
+    assert s.push(a)? == .First
+    assert (try s.push(b)).is_err()
+    assert s.push(view_at(page, 300, 700, 60, 0, false)?)? == .Added { rows: 300 }
+    assert s.rows() == 1000
+    assert Stitcher.finish(move s)?.h == 1000
+}
+
+test "the end of the page is still, also with a blinking caret" {
+    let page = long_page(420, 1500, 3)
+    let a = view_at(page, 800, 700, 60, 0, true)?
+    assert find_shift(a, a) == .Still
+    let b = a.clone()
+    paint_box(mut b, 200, 400, 2, 18, 0x000000)
+    assert find_shift(a, b) == .Still
+}
+
+test "small noise does not break the match" {
+    let page = long_page(420, 1500, 21)
+    let a = view_at(page, 100, 700, 60, 0, false)?
+    let b = view_at(page, 433, 700, 60, 0, false)?
+    let seed: u64 = 5
+    for i in 0..b.rgba.len() {
+        if i % 4 != 3 && b.rgba[i] > 10 { b.rgba[i] = b.rgba[i] - roll(mut seed, 6).to_u8() }
+    }
+    assert find_shift(a, b) == .Moved { rows: 333 }
+}
+
+test "frames of different sizes are refused" {
+    let a = Image.filled(50, 50, 0xFFFFFF, 255u8)
+    let b = Image.filled(50, 60, 0xFFFFFF, 255u8)
+    assert (try stitch_vertical([a, b])).err() is .Some(.FrameSize { frame: 1 })
+    assert (try stitch_vertical([])).err() is .Some(.BadSize)
+}

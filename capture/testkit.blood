@@ -1,0 +1,17 @@
+namespace capture
+
+/// Test support in `csrc/bs_capture_testkit.m`. The app does not use it.
+priv extern service Kit {
+    fn on_main() -> i32 = "bs_capture_test_main";
+    fn pump(ms: i32) -> i32 = "bs_capture_test_pump";
+    fn overlay(o: NativeOptions, label: [u8], path: [u8], script: [u8]) -> i32 = "bs_capture_test_overlay";
+    fn size(path: [u8]) -> i64 = "bs_capture_test_size";
+    fn mismatch(path: [u8], ox: i64, oy: i64, zoom: i32, tolerance: i32) -> i64 = "bs_capture_test_mismatch";
+    fn corner_alpha(path: [u8]) -> i32 = "bs_capture_test_corner_alpha";
+    fn window(w: i32, h: i32, extra: i32) -> i64 = "bs_capture_test_window";
+    fn window_level(level: i32) -> i32 = "bs_capture_test_window_level";
+    fn window_visible() -> i32 = "bs_capture_test_window_visible";
+    fn window_close() -> i32 = "bs_capture_test_window_close";
+    fn exclusive() -> i32 = "bs_capture_test_exclusive";
+    fn overlay_count() -> i32 = "bs_capture_test_overlay_count";
+}

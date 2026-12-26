@@ -1,0 +1,35 @@
+namespace shell
+
+/// Shows (`true`) or hides (`false`) the Dock icon and the app menu.
+pub fn set_dock_visible(on: bool) needs { Mac } fails { ShellError } { done(Mac.set_policy(if on { 1 } else { 0 }))? }
+
+/// Brings the app to the front.
+pub fn activate() needs { Mac } { Mac.activate() }
+
+@derive(Copy, Eq, Show) pub enum LoginState { Off, On, NeedsApproval, NotInBundle }
+
+/// `NotInBundle` means that the program does not run from an app bundle, so macOS cannot start it at login.
+pub fn login_state() -> LoginState needs { Mac } {
+    match Mac.login_status() { 1 => .On, 2 => .NeedsApproval, 3 => .NotInBundle, _ => .Off }
+}
+
+/// Turns launch at login on or off. Read `login_state` after it: the user can have to approve it.
+pub fn set_launch_at_login(on: bool) needs { Mac } fails { ShellError } { done(Mac.login_set(if on { 1 } else { 0 }))? }
+
+/// Plays a macOS sound such as `Tink` when `on` is true.
+pub fn play_sound(name: str, on: bool) needs { Mac } fails { ShellError } { if on { done(Mac.play_sound(name))? } }
+
+/// Selects the file in Finder.
+pub fn reveal(path: str) needs { Mac } fails { ShellError } { done(Mac.reveal(path))? }
+
+/// Opens a file or folder with its default app.
+pub fn open_file(path: str) needs { Mac } fails { ShellError } { done(Mac.open_path(path))? }
+
+/// Opens a link. Only `http`, `https`, `mailto` and the System Settings scheme are allowed.
+pub fn open_url(url: str) needs { Mac } fails { ShellError } { done(Mac.open_url(url))? }
+
+/// Asks for a folder. Events: `folder.picked` with the path, or `folder.cancel`.
+pub fn choose_folder(start: str, prompt: str) needs { Mac } fails { ShellError } { done(Mac.choose_folder(start, prompt))? }
+
+/// Shows a short message near the bottom of the screen. It does not take the focus.
+pub fn toast(title: str, text: str, ms: u32 = 2200) needs { Mac } fails { ShellError } { done(Mac.toast(title, text, ms))? }

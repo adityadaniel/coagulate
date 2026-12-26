@@ -1,0 +1,46 @@
+namespace share
+
+/// The user's clipboard. Tests give the name of a private pasteboard instead.
+pub fn general_board() -> str { "" }
+
+/// Copies an image as PNG, TIFF and file URL, so that editors, browsers and Finder can all paste it.
+pub fn copy_image(path: str, board: str) needs { Native } fails { ShareError } {
+    check_path("copy", path)?
+    let _ = checked("copy", Native.copy_image(path, board))?
+}
+
+/// Copies a file of any type, such as a recording, as a file URL.
+pub fn copy_file(path: str, board: str) needs { Native } fails { ShareError } {
+    check_path("copy", path)?
+    let _ = checked("copy", Native.copy_file(path, board))?
+}
+
+pub fn copy_text(text: str, board: str) needs { Native } fails { ShareError } {
+    let _ = checked("copy", Native.copy_text(text, board))?
+}
+
+/// Where the share sheet opens.
+@derive(Copy) pub enum Anchor {
+    /// A rectangle of the key window, in points from its top-left corner.
+    KeyWindow { x: f64, y: f64, w: f64, h: f64 }
+    /// This app's item in the menu bar.
+    StatusItem
+}
+
+/// Opens the macOS share sheet. It later posts `share.done` (path, service) or `share.cancel` (path).
+pub fn share_sheet(path: str, anchor: Anchor) needs { Native } fails { ShareError } {
+    check_path("share", path)?
+    let code = match anchor {
+        .KeyWindow { x, y, w, h } => Native.sheet(path, 0, x, y, w, h)
+        .StatusItem => Native.sheet(path, 1, 0.0, 0.0, 0.0, 0.0)
+    }
+    let _ = checked("share", code)?
+}
+
+/// Starts a drag of a file from the mouse event that the app handles now. The left button must be
+/// down. `window` is a window number, or 0 for the window below the pointer.
+/// Posts `drag.done` (path, `copied` or `cancelled`) at the end.
+pub fn begin_drag(path: str, window: i64) needs { Native } fails { ShareError } {
+    check_path("drag", path)?
+    let _ = checked("drag", Native.begin_drag(path, window))?
+}
