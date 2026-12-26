@@ -4,6 +4,8 @@ Coagulate is a screen capture app for macOS, written in the [Blood](https://gith
 programming language. It runs in the menu bar. It takes screenshots, records the screen, and has an
 editor for marks and text.
 
+![The Coagulate editor with an arrow, a text, a highlight, step numbers and a blur on a sample picture](docs/editor.png)
+
 ## Features
 
 - **Capture:** area, window, full screen, one display, freehand shape, delay, and scrolling pages.
@@ -13,6 +15,14 @@ editor for marks and text.
 - **Sharing:** clipboard, PNG or JPG files, drag and drop, share sheet, pinned pictures, text
   recognition, and upload with a link.
 - **History and settings:** search old captures, and change shortcuts, file names, folders and formats.
+
+## Screenshots
+
+| Launcher | Recording settings |
+|---|---|
+| ![The launcher with nine capture and recording modes](docs/launcher.png) | ![The recording settings with webcam and pointer options](docs/settings.png) |
+
+![The history with three sample captures and the actions for one of them](docs/history.png)
 
 ## Requirements
 
