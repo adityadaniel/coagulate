@@ -11,12 +11,16 @@ editor for marks and text.
 ## Features
 
 - **Capture:** area, window, full screen, one display, freehand shape, delay, and scrolling pages.
+  A window capture can sit on the desktop wallpaper or on a picture of your choice, with a shadow and
+  rounded corners. Turn this off to get the usual window picture.
 - **Recording:** video with microphone, Mac sound, webcam, pointer and click effects. Trim and GIF export.
 - **Editor:** arrows, lines, shapes, pen, text, blur, pixelate, highlighter, magnifier, step numbers,
   emoji and crop, with undo. It can find and blur sensitive text.
 - **Sharing:** clipboard, PNG or JPG files, drag and drop, share sheet, pinned pictures, text
-  recognition, and upload with a link.
+  recognition, and upload with a link. A new capture shows a small quick panel in the corner, and
+  closes it after a time that you set.
 - **History and settings:** search old captures, and change shortcuts, file names, folders and formats.
+  Each capture is saved in the save folder.
 
 ## Screenshots
 

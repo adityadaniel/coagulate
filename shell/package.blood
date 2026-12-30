@@ -7,7 +7,7 @@ Package {
         macos: Link {
             c_sources: ["csrc/bs_shell_status.m", "csrc/bs_shell_hotkey.m", "csrc/bs_shell_app.m", "csrc/bs_shell_keys.m"]
             c_flags: ["-fobjc-arc"]
-            frameworks: ["AppKit", "Foundation", "Carbon", "ImageIO", "ServiceManagement"]
+            frameworks: ["AppKit", "Foundation", "Carbon", "ImageIO", "ServiceManagement", "UniformTypeIdentifiers"]
         }
     }
 }

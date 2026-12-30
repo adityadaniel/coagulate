@@ -56,12 +56,19 @@ pub fn ImageFormat.ext(f: ImageFormat) -> str { match f { .Png => "png", .Jpg =>
     pub sounds: bool = true
     pub sound_name: str = "Tink"
     pub copy_after_capture: bool = true
-    pub save_after_capture: bool = false
+    /// Save a copy of each capture in the save folder.
+    pub save_after_capture: bool = true
     pub show_quick_panel: bool = true
+    /// Seconds until the quick panel closes itself. 0 keeps it until the user closes it.
+    pub quick_panel_seconds: u64 = 8
     /// Pinned pictures fade while the pointer is away.
     pub pin_fade: bool = false
     pub include_cursor: bool = false
     pub window_shadow: bool = true
+    /// Put a background behind captured windows.
+    pub window_background: bool = true
+    /// A picture file for the window background. Empty uses the desktop wallpaper.
+    pub background_path: str = ""
     pub timer_seconds: u64 = 5
     pub history_limit: u64 = 200
     pub show_dock_icon: bool = false
@@ -89,6 +96,7 @@ pub fn Settings.normalize(mut s: Settings) {
     s.record.webcam_corner = std.num.min(s.record.webcam_corner, 3)
     s.gif.fps = std.num.clamp(s.gif.fps, 1, 50)
     s.gif.max_width = std.num.clamp(s.gif.max_width, 64, 7680)
+    s.quick_panel_seconds = std.num.min(s.quick_panel_seconds, 60)
     if s.naming.trim().is_empty() { s.naming = Settings.defaults().naming }
     if s.save_folder.trim().is_empty() { s.save_folder = Settings.defaults().save_folder }
     for b in default_bindings() {
@@ -139,7 +147,8 @@ pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
     let c = std.json.Cursor.new(text)
     let d = Settings.defaults()
     let known = ["version", "hotkeys", "save_folder", "naming", "next_number", "format", "jpeg_quality", "sounds",
-        "sound_name", "copy_after_capture", "save_after_capture", "show_quick_panel", "pin_fade", "include_cursor", "window_shadow",
+        "sound_name", "copy_after_capture", "save_after_capture", "show_quick_panel", "quick_panel_seconds", "pin_fade",
+        "include_cursor", "window_shadow", "window_background", "background_path",
         "timer_seconds", "history_limit", "show_dock_icon", "launch_at_login", "record", "gif", "upload", "extra"]
     let extra = extra_of(c, known)?
     let empty = std.json.Cursor.new("{}")
@@ -159,9 +168,12 @@ pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
         copy_after_capture: pick(c, "copy_after_capture", d.copy_after_capture)
         save_after_capture: pick(c, "save_after_capture", d.save_after_capture)
         show_quick_panel: pick(c, "show_quick_panel", d.show_quick_panel)
+        quick_panel_seconds: pick(c, "quick_panel_seconds", d.quick_panel_seconds)
         pin_fade: pick(c, "pin_fade", d.pin_fade)
         include_cursor: pick(c, "include_cursor", d.include_cursor)
         window_shadow: pick(c, "window_shadow", d.window_shadow)
+        window_background: pick(c, "window_background", d.window_background)
+        background_path: pick(c, "background_path", d.background_path)
         timer_seconds: pick(c, "timer_seconds", d.timer_seconds)
         history_limit: pick(c, "history_limit", d.history_limit)
         show_dock_icon: pick(c, "show_dock_icon", d.show_dock_icon)

@@ -155,6 +155,9 @@ test "settings go to JSON and back" {
     s.record.microphone = true
     s.gif.fps = 20
     s.upload.endpoint = "https://files.example.test/up"
+    s.quick_panel_seconds = 15
+    s.window_background = false
+    s.background_path = "/Users/me/Wallpaper.png"
     s.set_shortcut("capture.area", "cmd+alt+a")
     s.set_shortcut("record.toggle", "")
     let back = Settings.from_json(s.to_json())?
@@ -173,6 +176,9 @@ test "missing, wrong and unknown fields" {
     assert s.record.fps == 60
     assert s.record.clicks
     assert s.gif == GifOptions {}
+    assert s.quick_panel_seconds == 8
+    assert s.window_background && s.background_path.is_empty()
+    assert Settings.from_json(r#"{"quick_panel_seconds":900}"#)?.quick_panel_seconds == 60
     assert s.shortcut_of("capture.area") == "ctrl+shift+1"
     // The default of this command is taken by the user, so it stays without a shortcut.
     assert s.shortcut_of("capture.fullscreen") == ""

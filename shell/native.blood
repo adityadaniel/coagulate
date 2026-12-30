@@ -21,6 +21,8 @@ pub extern service Mac {
     fn open_path(path: [u8]) -> i32 = "bs_shell_open_path";
     fn open_url(url: [u8]) -> i32 = "bs_shell_open_url";
     fn choose_folder(start: [u8], prompt: [u8]) -> i32 = "bs_shell_choose_folder";
+    fn choose_image(start: [u8], prompt: [u8]) -> i32 = "bs_shell_choose_image";
+    fn wallpaper(x: f64, y: f64, mut buf: [u8]) -> i64 = "bs_shell_wallpaper";
     fn toast(title: [u8], text: [u8], ms: u32) -> i32 = "bs_shell_toast";
     fn last_error(mut buf: [u8]) -> i64 = "bs_shell_last_error";
     fn system_keys() -> i32 = "bs_shell_system_keys";

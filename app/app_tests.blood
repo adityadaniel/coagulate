@@ -8,7 +8,7 @@ fn after(move msgs: Vec<Msg>) -> State {
 }
 
 test "each switch changes its own setting" {
-    let all: [Flag; 20] = [.Sounds, .CopyAfter, .SaveAfter, .QuickPanel, .Cursor, .Shadow, .Dock, .Login, .Mic,
+    let all: [Flag; 21] = [.Sounds, .CopyAfter, .SaveAfter, .QuickPanel, .Cursor, .Shadow, .WindowBg, .Dock, .Login, .Mic,
         .SystemAudio, .Webcam, .RecCursor, .Halo, .Clicks, .Keys, .CamRound, .PinFade, .GifLoop, .UploadOn, .CopyLink]
     for f in all {
         let s = after([Msg.Toggle { flag: f }])
@@ -21,6 +21,16 @@ test "numbers stay in their limits" {
     let s = after([Msg.SetNumber { which: .Quality, value: 400.0 }, Msg.SetNumber { which: .Timer, value: -3.0 }])
     assert s.settings.jpeg_quality == 100
     assert s.settings.timer_seconds == 1
+    let q = after([Msg.SetNumber { which: .QuickSeconds, value: 12.0 }])
+    assert q.settings.quick_panel_seconds == 12
+    assert after([Msg.SetNumber { which: .QuickSeconds, value: 400.0 }]).settings.quick_panel_seconds == 60
+}
+
+test "a capture is saved to the folder and the quick panel has a time limit by default" {
+    let d = shell.Settings.defaults()
+    assert d.save_after_capture
+    assert d.show_quick_panel && d.quick_panel_seconds == 8
+    assert d.window_background && d.background_path.is_empty()
 }
 
 test "a typed secret does not go to the settings file" {
@@ -70,4 +80,20 @@ test "the screenshot keys are ready only after Coagulate has them" {
 test "a webcam corner stays in its limits" {
     assert after([Msg.SetCorner { ix: 9 }]).settings.record.webcam_corner == 3
     assert after([Msg.SetCorner { ix: 1 }]).settings.record.webcam_corner == 1
+}
+
+test "the launcher has room for a notice" {
+    let quiet = launcher_height(State { screen_ok: true })
+    let short = launcher_height(State { screen_ok: true, notice: "The capture folder cannot be used." })
+    let long = launcher_height(State { screen_ok: true, notice: "${partial_text(19, 20)} All the pictures are in /Users/me/Library/Application Support/Coagulate/captures/Capture 2026-12-29 09.23.26.frames." })
+    assert quiet == 460.0
+    assert short >= quiet + 50.0
+    assert long >= short + 60.0
+    assert launcher_height(State { notice: "Short." }) > launcher_height(State {})
+}
+
+test "a longer message stays longer" {
+    assert reading_ms("Copied.") == 2200
+    assert reading_ms(partial_text(19, 20)) >= 6000
+    assert reading_ms(partial_text(19, 20).repeat(9)) == 9000
 }

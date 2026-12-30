@@ -230,3 +230,34 @@ test "the lens shows an enlarged source" {
     for x in 168..176u64 { if img.pixel(x, 130) != 0xFFFFFFFF { dark = true } }
     assert dark
 }
+
+test "a window is framed on a background picture" {
+    provide { std.sys.Host, Native } {
+        let t = folder()?
+        let win = "$t/window.png"
+        let bg = "$t/bg.png"
+        let out = "$t/framed.png"
+        save_png(Image.filled(100, 60, 0xFF0000, 255u8), win)?
+        save_png(Image.filled(400, 300, 0x0000FF, 255u8), bg)?
+        frame_window(win, bg, out, 40.0, 10.0, true)?
+        let img = load(out)?
+        // 100 x 60 plus 40 points on each side at 72 dpi.
+        assert (img.w, img.h) == (180, 140)
+        // The window sits in the middle.
+        assert near_px(img.pixel(90, 70), 0xFF0000FF, 1)
+        assert near_px(img.pixel(45, 70), 0xFF0000FF, 1)
+        // The background shows around it.
+        assert near_px(img.pixel(2, 2), 0x0000FFFF, 2)
+        // The window has rounded corners and a shadow under it.
+        assert img.pixel(40, 40) != 0xFF0000FF
+        assert img.pixel(90, 104) != 0x0000FFFF
+        frame_window(win, bg, out, 40.0, 10.0, false)?
+        let flat = load(out)?
+        assert near_px(flat.pixel(90, 104), 0x0000FFFF, 0)
+        assert flat.pixel(40, 40) != 0xFF0000FF
+        // A missing picture is an error.
+        assert (try frame_window(win, "$t/none.png", out, 40.0, 10.0, false)).is_err()
+        assert (try frame_window("$t/none.png", bg, out, 40.0, 10.0, false)).is_err()
+        std.sys.Fs.remove_tree(t)?
+    }
+}

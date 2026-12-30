@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <ImageIO/ImageIO.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <math.h>
 
 enum { BS_OK = 0, BS_OPEN = -1, BS_DECODE = -2, BS_ENCODE = -3, BS_WRITE = -4, BS_SIZE = -5 };
 
@@ -114,6 +115,114 @@ int bs_raster_load(const uint8_t *path, size_t n, uint8_t *buf, size_t cap) {
         }
         CGImageRelease(img);
         return code;
+    }
+}
+
+// A window picture on a background picture, written as a PNG. The background fills the canvas (the middle
+// part is kept), and the window is centered with rounded corners and, when `shadow` is not 0, a soft shadow.
+// `pad` and `radius` are in points at 72 dpi; the DPI of the window picture gives the pixel scale.
+// Returns BS_OPEN when the window file is missing, BS_DECODE when a picture cannot be read, BS_SIZE for a
+// bad size, BS_ENCODE when the PNG cannot be made and BS_WRITE when the file cannot be written.
+int bs_raster_frame(const uint8_t *window_path, size_t wn, const uint8_t *bg_path, size_t bn,
+                    const uint8_t *out_path, size_t on, double pad, double radius, int32_t shadow) {
+    @autoreleasepool {
+        NSURL *wurl = file_url(window_path, wn), *burl = file_url(bg_path, bn), *ourl = file_url(out_path, on);
+        if (!wurl) return BS_OPEN;
+        if (!ourl) return BS_WRITE;
+        if (![NSFileManager.defaultManager isReadableFileAtPath:wurl.path]) return BS_OPEN;
+        if (!burl || ![NSFileManager.defaultManager isReadableFileAtPath:burl.path]) return BS_DECODE;
+        CGImageSourceRef wsrc = open_source(window_path, wn);
+        CGImageSourceRef bsrc = open_source(bg_path, bn);
+        if (!wsrc || !bsrc) {
+            if (wsrc) CFRelease(wsrc);
+            if (bsrc) CFRelease(bsrc);
+            return BS_DECODE;
+        }
+        NSDictionary *wp = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(wsrc, 0, NULL));
+        NSDictionary *bp = CFBridgingRelease(CGImageSourceCopyPropertiesAtIndex(bsrc, 0, NULL));
+        double dpi = [wp[(id)kCGImagePropertyDPIWidth] doubleValue];
+        double k = dpi > 0 ? dpi / 72.0 : 1.0;
+        CGImageRef win = CGImageSourceCreateImageAtIndex(wsrc, 0, NULL);
+        // A picture from a camera or a phone can have a rotation. Turn the background upright.
+        size_t bw = [bp[(id)kCGImagePropertyPixelWidth] unsignedIntegerValue];
+        size_t bh = [bp[(id)kCGImagePropertyPixelHeight] unsignedIntegerValue];
+        size_t long_side = MAX(bw, bh);
+        CGImageRef bg = long_side ? CGImageSourceCreateThumbnailAtIndex(bsrc, 0, (__bridge CFDictionaryRef)@{
+            (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES,
+            (id)kCGImageSourceCreateThumbnailWithTransform: @YES,
+            (id)kCGImageSourceThumbnailMaxPixelSize: @(long_side),
+        }) : NULL;
+        if (!bg) bg = CGImageSourceCreateImageAtIndex(bsrc, 0, NULL);
+        CFRelease(wsrc);
+        CFRelease(bsrc);
+        if (!win || !bg) {
+            if (win) CGImageRelease(win);
+            if (bg) CGImageRelease(bg);
+            return BS_DECODE;
+        }
+        size_t ww = CGImageGetWidth(win), wh = CGImageGetHeight(win);
+        bw = CGImageGetWidth(bg);
+        bh = CGImageGetHeight(bg);
+        double p = MAX(isfinite(pad) ? pad : 0, 0) * k;
+        double r = MAX(isfinite(radius) ? radius : 0, 0) * k;
+        size_t cw = ww + (size_t)llround(2 * p), ch = wh + (size_t)llround(2 * p);
+        if (ww < 1 || wh < 1 || bw < 1 || bh < 1 || cw < 1 || ch < 1 || cw > 32768 || ch > 32768) {
+            CGImageRelease(win);
+            CGImageRelease(bg);
+            return BS_SIZE;
+        }
+        CGColorSpaceRef srgb = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef ctx = CGBitmapContextCreate(NULL, cw, ch, 8, 0, srgb, (CGBitmapInfo)kCGImageAlphaPremultipliedLast);
+        if (!ctx) {
+            CGColorSpaceRelease(srgb);
+            CGImageRelease(win);
+            CGImageRelease(bg);
+            return BS_SIZE;
+        }
+        CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+        // The background keeps its shape and fills the canvas; the outer parts are cut off.
+        double cover = MAX((double)cw / bw, (double)ch / bh);
+        double dw = bw * cover, dh = bh * cover;
+        CGContextDrawImage(ctx, CGRectMake(((double)cw - dw) / 2, ((double)ch - dh) / 2, dw, dh), bg);
+        CGRect wr = CGRectMake(p, p, ww, wh);
+        double rr = MIN(r, MIN(ww, wh) / 2);
+        CGPathRef shape = CGPathCreateWithRoundedRect(wr, rr, rr, NULL);
+        if (shadow) {
+            CGContextSaveGState(ctx);
+            CGFloat parts[4] = {0, 0, 0, 0.35};
+            CGColorRef ink = CGColorCreate(srgb, parts);
+            CGContextSetShadowWithColor(ctx, CGSizeMake(0, -MAX(2.0, r * 0.6)), MAX(4.0, r * 2.2), ink);
+            CGContextSetRGBFillColor(ctx, 0, 0, 0, 1);
+            CGContextAddPath(ctx, shape);
+            CGContextFillPath(ctx);
+            CGColorRelease(ink);
+            CGContextRestoreGState(ctx);
+        }
+        CGContextSaveGState(ctx);
+        CGContextAddPath(ctx, shape);
+        CGContextClip(ctx);
+        CGContextDrawImage(ctx, wr, win);
+        CGContextRestoreGState(ctx);
+        CGPathRelease(shape);
+        CGImageRelease(win);
+        CGImageRelease(bg);
+        CGImageRef out = CGBitmapContextCreateImage(ctx);
+        CGContextRelease(ctx);
+        CGColorSpaceRelease(srgb);
+        if (!out) return BS_ENCODE;
+        NSMutableData *bytes = [NSMutableData data];
+        CGImageDestinationRef dst = CGImageDestinationCreateWithData((__bridge CFMutableDataRef)bytes,
+                                                                     (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL);
+        bool ok = false;
+        if (dst) {
+            NSDictionary *opt = @{(id)kCGImagePropertyDPIWidth: @(72 * k), (id)kCGImagePropertyDPIHeight: @(72 * k)};
+            CGImageDestinationAddImage(dst, out, (__bridge CFDictionaryRef)opt);
+            ok = CGImageDestinationFinalize(dst);
+            CFRelease(dst);
+        }
+        CGImageRelease(out);
+        if (!ok) return BS_ENCODE;
+        return [bytes writeToURL:ourl options:NSDataWritingAtomic error:nil] ? BS_OK : BS_WRITE;
     }
 }
 

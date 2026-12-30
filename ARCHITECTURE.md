@@ -72,6 +72,7 @@ Dependencies: `annotate` has none. `raster` uses `annotate`. `capture`, `record`
 | `quick` | action, path, panel id | `share` |
 | `share.done`, `share.cancel`, `drag.done` | result of a share or a drag | `share` |
 | `folder.picked` | path | `shell` |
+| `image.picked` | path | `shell` |
 | `shortcut.recorded` | shortcut | `shell` |
 | `shortcut.cleared` | none | `shell` |
 | `menu` | command id | `shell` |
@@ -114,6 +115,7 @@ Document.draw_ops(d: Document) -> Vec<DrawOp>
 raster.size(path) ; raster.load(path) -> Image { w, h, rgba } ; raster.save_png / save_jpg(quality)
 raster.render(source: Image, ops: [annotate.DrawOp]) -> Image    // exact export picture
 raster.crop, mask_polygon, blur_rect, pixelate_rect, stitch_vertical, detect_rects
+raster.frame_window(window_path, background_path, out_path, pad, radius, shadow)  // window on a background
 
 // capture
 capture.start(mode, options)      // posts capture.done / cancel / error

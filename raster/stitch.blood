@@ -9,6 +9,9 @@ priv const DETAIL: i32 = 16
 /// The same two limits for bin averages, which are times 16.
 priv const CLOSE: i32 = 56
 priv const STEP: i32 = 72
+priv const EXACT: f64 = 0.998
+/// A page repeats when its rows agree this well with a copy of themselves at some shift.
+priv const REPEAT: f64 = 0.85
 
 /// What the matcher keeps from a frame: brightness for each pixel, and averages for each bin and row
 /// (times 16). The right edge is left out, because a scroll bar moves there.
@@ -53,6 +56,12 @@ priv fn row_detail(l: Look, y: u64) -> bool {
     false
 }
 
+/// True when one of the given bins of row `y` has a clear change from the row above.
+priv fn row_detail_in(l: Look, y: u64, bins: [u64]) -> bool {
+    for b in bins { if detail(l, y, b) { return true } }
+    false
+}
+
 priv fn row_same(a: Look, b: Look, y: u64) -> bool {
     let p = a.light.view_of()[y * a.w..y * a.w + a.used]
     let q = b.light.view_of()[y * b.w..y * b.w + b.used]
@@ -92,7 +101,7 @@ pub enum Shift {
     Lost
 }
 
-@derive(Copy) priv struct Candidate { pub d: u64, pub score: f64 }
+@derive(Copy) priv struct Candidate { pub d: u64, pub score: f64, pub agree: f64 = 0.0 }
 
 /// Finds how far the content moved between two frames of the same size.
 pub fn find_shift(before: Image, after: Image) -> Shift {
@@ -117,11 +126,14 @@ priv fn shift_of(a: Look, b: Look, hint: Option<u64>) -> (Shift, u64, u64) {
         // A change so small that no bin shows it: a caret or a pointer.
         return (.Still, top, fixed.1)
     }
-    let rows = [y for y in fixed.2 + 1..end if row_detail(b, y)]
+    // Only rows with detail in a live bin can tell about the move. Keeping the others out of the
+    // list makes the sampling step smaller, so a few telling rows are not skipped.
+    let rows = [y for y in fixed.2 + 1..end if row_detail_in(b, y, live.view_of())]
     if rows.is_empty() { return (.Lost, top, fixed.1) }
     let least = std.num.max((end - top) / 12, 12)
     if end - top <= least { return (.Lost, top, fixed.1) }
     let best: Vec<Candidate> = []
+    let strict: Vec<Candidate> = []
     let last = end - top - least
     let n: u64 = 0
     for d in 0..last + 1 {
@@ -130,13 +142,20 @@ priv fn shift_of(a: Look, b: Look, hint: Option<u64>) -> (Shift, u64, u64) {
         let usable = rows.len() - n
         while rows.len() > usable { let _ = rows.try_pop() }
         if usable == 0 { break }
-        let score = rough_score(a, b, rows.view_of(), live.view_of(), d)
-        if score > 0.0 { keep_best(mut best, Candidate { d, score }) }
+        let rough = rough_score(a, b, rows.view_of(), live.view_of(), d)
+        if rough.0 > 0.0 { keep_best(mut best, Candidate { d, score: rough.0 }) }
+        if rough.1 > 0.0 { keep_best(mut strict, Candidate { d, score: rough.1 }) }
+    }
+    for c in strict {
+        let known = false
+        for k in best { if k.d == c.d { known = true } }
+        if !known { best.push(c) }
     }
     // The same page place can win by chance in averages, so check the best ones with all pixels.
     let win: Option<u64> = .None
     let win_score = 0.0
-    let sure: Vec<Candidate> = []
+    let fit: Vec<Candidate> = []
+    let peak = 0.0
     for c in best {
         let r = exact_score(a, b, fixed.2, end, live.view_of(), c.d)
         // A small common part can agree by chance, so it must agree almost fully. One line on both
@@ -144,24 +163,79 @@ priv fn shift_of(a: Look, b: Look, hint: Option<u64>) -> (Shift, u64, u64) {
         let part = (end - top - c.d).to_f64() / (end - top).to_f64()
         let need = std.f64.clamp(1.1 - part, 0.72, 0.9)
         if r.1 < need || r.2 < 6.0 { continue }
-        if r.1 >= 0.97 { sure.push(Candidate { d: c.d, score: r.0 }) }
+        fit.push(Candidate { d: c.d, score: r.0, agree: r.1 })
+        if r.1 > peak { peak = r.1 }
         if win.is_none() || r.0 > win_score {
             win = .Some(c.d)
             win_score = r.0
         }
     }
     let .Some(d) = win else { return (.Lost, top, fixed.1) }
-    if hint is .Some(want) {
-        let far = std.u64.MAX
-        for c in sure {
-            let away = if c.d > want { c.d - want } else { want - c.d }
-            if away < far && sure.len() > 1 {
-                far = away
+    if peak >= 0.97 {
+        win_score = 0.0
+        for c in fit {
+            let score = c.score * sharpen(c.agree, 8)
+            if score > win_score {
+                win_score = score
                 d = c.d
             }
         }
+        let equal = [c for c in fit if peak - c.agree <= 0.0005]
+        if equal.len() > 1 {
+            let all = [c for c in 0..BINS]
+            let whole = [c for c in equal if exact_score(a, b, fixed.2, end, all.view_of(), c.d).1 >= EXACT]
+            if whole.len() > 0 {
+                let kept = whole.any { c => c.d == d }
+                if !kept { d = whole[0].d }
+                equal = whole
+            }
+        }
+        if hint is .Some(want) && equal.len() > 1 {
+            let far = std.u64.MAX
+            for c in equal {
+                let away = if c.d > want { c.d - want } else { want - c.d }
+                if away < far {
+                    far = away
+                    d = c.d
+                }
+            }
+        }
     }
+    if doubtful(a, b, fit, live.view_of(), fixed.2, end, d) { return (.Lost, top, fixed.1) }
     if d == 0 { (.Still, top, fixed.1) } else { (.Moved { rows: d }, top, fixed.1) }
+}
+
+priv fn doubtful(a: Look, b: Look, fit: [Candidate], live: [u64], from_row: u64, end: u64, d: u64) -> bool {
+    for c in fit {
+        if c.d == d && c.agree >= EXACT {
+            if live.len() * 2 >= BINS { return false }
+            // With few live columns, a shift can agree on all of them by chance on a page that
+            // repeats. Then also check all columns before the join is taken as exact.
+            let all = [c for c in 0..BINS]
+            if exact_score(a, b, from_row, end, all.view_of(), d).1 >= EXACT { return false }
+        }
+    }
+    repeats(a, from_row, end)
+}
+
+priv fn repeats(a: Look, from_row: u64, end: u64) -> bool {
+    let rows = [y for y in from_row + 1..end if row_detail(a, y)]
+    let all = [c for c in 0..BINS]
+    for d in 12..(end - from_row) / 2 {
+        while rows.len() > 0 && rows[rows.len() - 1] + d >= end { let _ = rows.try_pop() }
+        if rows.len() < 6 { return false }
+        let r = rough_score(a, a, rows.view_of(), all.view_of(), d)
+        // Random rows of text can agree a little by chance, so ask for a near full match.
+        if r.0 > 0.0 && r.2 >= REPEAT { return true }
+    }
+    false
+}
+
+/// Raises `v` to the power of 2^`squarings` by repeated squaring. `sharpen(v, 8)` is `v^256`.
+priv fn sharpen(v: f64, squarings: u64) -> f64 {
+    let out = v
+    for _ in 0..squarings { out = out * out }
+    out
 }
 
 /// Keeps the 14 candidates with the highest score.
@@ -175,8 +249,9 @@ priv fn keep_best(mut best: Vec<Candidate>, c: Candidate) {
     if best[low].score < c.score { best[low] = c }
 }
 
-/// Evidence from the row signatures: details that agree, minus details that do not.
-priv fn rough_score(a: Look, b: Look, rows: [u64], live: [u64], d: u64) -> f64 {
+/// Evidence from the row signatures: details that agree, minus details that do not. Also gives the
+/// part of the details that agree.
+priv fn rough_score(a: Look, b: Look, rows: [u64], live: [u64], d: u64) -> (f64, f64, f64) {
     let step = std.num.max(rows.len() / 90, 1)
     let ab = a.bins.view_of()
     let bb = b.bins.view_of()
@@ -193,7 +268,9 @@ priv fn rough_score(a: Look, b: Look, rows: [u64], live: [u64], d: u64) -> f64 {
         }
         i = i + step
     }
-    (good.to_f64() - bad.to_f64() * 1.2) * step.to_f64()
+    let each = step.to_f64()
+    let part = good.to_f64() / std.num.max(good + bad, 1).to_f64()
+    ((good.to_f64() - bad.to_f64() * 1.2) * each, good.to_f64() * each * sharpen(part, 6), part)
 }
 
 /// Checks every pixel of the common rows. Gives the evidence, the part of the detail pixels that
@@ -348,11 +425,24 @@ pub fn stitch_vertical(frames: [Image]) -> Image fails { Error } {
     Stitcher.finish(move s)?
 }
 
+pub struct Joined { pub size: ImageSize, pub used: u64, pub problem: Option<Error> }
+
 /// The same for picture files. Only one frame is in memory at a time.
-pub fn stitch_files(paths: [str], out: str) -> ImageSize needs { Native } fails { Error } {
+pub fn stitch_files(paths: [str], out: str) -> Joined needs { Native } fails { Error } {
     let s = Stitcher.new()
-    for p in paths { let _ = s.push(load(p)?)? }
+    let used: u64 = 0
+    let problem: Option<Error> = .None
+    for p in paths {
+        let step = try { let img = load(p)?; s.push(img)? }
+        if step is .Err(e) {
+            // One frame is not a joined picture. Two or more are, even when they did not move.
+            if used <= 1 { fail e }
+            problem = .Some(e)
+            break
+        }
+        used = used + 1
+    }
     let img = Stitcher.finish(move s)?
     save_png(img, out)?
-    ImageSize { w: img.w, h: img.h, dpi: img.dpi }
+    Joined { size: ImageSize { w: img.w, h: img.h, dpi: img.dpi }, used, problem }
 }
