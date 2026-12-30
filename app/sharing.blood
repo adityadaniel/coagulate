@@ -20,7 +20,8 @@ pub fn pin_picture(path: str, mut s: State) needs { Sharing, shell.Mac } {
 }
 
 pub fn show_quick(_path: str, picture: str, mut s: State) needs { Sharing, shell.Mac } {
-    if (try share.quick_show(picture, share.QuickOptions {})) is .Err(e) { say(mut s, e.message) }
+    let options = share.QuickOptions { dismiss_s: s.settings.quick_panel_seconds.to_f64() }
+    if (try share.quick_show(picture, options)) is .Err(e) { say(mut s, e.message) }
 }
 
 /// Reads the text of a picture. The text goes to the clipboard when `ocr.done` comes.

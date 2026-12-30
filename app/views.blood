@@ -219,9 +219,21 @@ fn general_tab(s: State, mut v: ui.View<Msg>) {
     toggle(mut v, s, "copy", "Copy each capture to the clipboard", .CopyAfter)
     toggle(mut v, s, "save", "Save each capture to the folder", .SaveAfter)
     toggle(mut v, s, "quick", "Show the quick panel after a capture", .QuickPanel)
+    if s.settings.show_quick_panel { amount(mut v, s, "quicksecs", "Close the quick panel after", "s", .QuickSeconds, 2.0, 30.0, 1.0) }
     toggle(mut v, s, "pinfade", "Fade pinned pictures while the pointer is away", .PinFade)
     toggle(mut v, s, "cursor", "Include the pointer in screenshots", .Cursor)
     toggle(mut v, s, "shadow", "Include the shadow of a window", .Shadow)
+    toggle(mut v, s, "windowbg", "Put a background behind captured windows", .WindowBg)
+    if s.settings.window_background {
+        let custom = !s.settings.background_path.is_empty()
+        v.row("bg", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            body(mut v, "l", "Window background")
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            hint(mut v, "p", if custom { std.path.file_name(s.settings.background_path) ?? s.settings.background_path } else { "Desktop wallpaper" })
+            ui.kit.button(mut v, "pick", "Choose picture…", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Run { command: "background.pick" })
+            if custom { ui.kit.button(mut v, "wall", "Use wallpaper", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, .Dark, Msg.Run { command: "background.wallpaper" }) }
+        }
+    }
     toggle(mut v, s, "sound", "Play a sound", .Sounds)
     toggle(mut v, s, "dock", "Show the app in the Dock", .Dock)
     toggle(mut v, s, "login", "Start at login", .Login)

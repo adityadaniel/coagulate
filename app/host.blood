@@ -72,8 +72,11 @@ fn start_capture(command: str, mut s: State, mut c: Core) needs { Mac, std.sys.F
         let _ = capture.request_accessibility()
         say(mut s, "Scroll by hand, or permit Accessibility for automatic scrolling.")
     }
+    // With a background, the window is taken without its shadow: the background step adds its own.
+    let window_capture = match mode { .Window | .WindowId { .. } => true, _ => false }
+    let framed = window_capture && s.settings.window_background
     let options = capture.Options {
-        path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow
+        path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow && !framed
         delay: if command == "capture.timed" { s.settings.timer_seconds.to_i32() } else { 0 }
     }
     match try capture.start(mode, options) {
@@ -132,6 +135,11 @@ pub fn run_command(command: str, mut s: State, mut c: Core) needs { Mac, Sharing
         "open.launcher" => { s.launcher = true; shell.activate() }
         "open.history" => { refresh_rows(mut s, c); s.history = true; shell.activate() }
         "open.settings" => { s.settings_open = true; shell.activate() }
+        "background.pick" => {
+            let start = if s.settings.background_path.is_empty() { "" } else { std.path.parent(s.settings.background_path) ?? "" }
+            if (try shell.choose_image(start, "Choose a background picture")) is .Err(e) { say(mut s, e.text) }
+        }
+        "background.wallpaper" => { s.settings.background_path = ""; s.dirty = true }
         "access.screen" => {
             let _ = native.System.request_screen_access()
             s.screen_ok = native.System.screen_access() == 1
@@ -258,6 +266,7 @@ pub fn handle_event(e: native.Event, mut s: State, mut c: Core) needs { Mac, Sha
             .Err(err) => say(mut s, err.message())
         }
         "shortcut.cleared" => { s.settings.set_shortcut(c.key_command, ""); s.dirty = true; apply_keys(mut s); build_menu(s, c) }
+        "image.picked" => { s.settings.background_path = e.payload.clone(); s.dirty = true }
         _ => sharing_event(e, mut s, mut c)
     }
 }
@@ -282,6 +291,30 @@ fn add_video(path: str, mode: str, mut s: State, mut c: Core) needs { Mac, Shari
     }
 }
 
+/// The picture behind a captured window: the chosen picture, or the desktop wallpaper of that display.
+fn window_background_image(rect: capture.Rect, mut s: State) -> Option<str> needs { Mac, std.sys.Fs } {
+    if !s.settings.background_path.is_empty() {
+        let p = s.settings.background_path.clone()
+        if std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false } { return .Some(p) }
+        s.settings.background_path = ""
+        s.dirty = true
+        say(mut s, "The background picture is not there. The desktop wallpaper is used.")
+    }
+    shell.wallpaper(rect.x + rect.w / 2.0, rect.y + rect.h / 2.0)
+}
+
+/// Puts the window picture on the background picture, in place. Returns the picture to keep.
+fn frame_window_capture(path: str, rect: capture.Rect, mut s: State) -> str needs { Mac, std.sys.Fs } {
+    let .Some(bg) = window_background_image(rect, mut s) else { return path.clone() }
+    let side = std.num.max(rect.w, rect.h)
+    let pad = std.f64.clamp(std.f64.round(side * 0.08), 32.0, 96.0)
+    let out = "${path}.bg.png"
+    match try raster.frame_window(path, bg, out, pad, 12.0, s.settings.window_shadow) {
+        .Ok(_) => match try std.sys.Fs.rename(out, path) { .Ok(_) => path.clone(), .Err(_) => out }
+        .Err(_) => { let _ = try std.sys.Fs.remove(out); path.clone() }
+    }
+}
+
 fn finish_capture(d: capture.Done, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
     if d.mode == "lasso" && d.points.len() >= 3 {
         let corners = [annotate.Point { x: p.x, y: p.y } for p in d.points]
@@ -289,8 +322,9 @@ fn finish_capture(d: capture.Done, mut s: State, mut c: Core) needs { Mac, Shari
         if !cut.is_empty() { say(mut s, cut); return }
     }
     if d.mode == "ocr" { c.scratch.push(d.path.clone()); read_text(d.path, mut s); return }
-    let size = raster.size(d.path) catch { e => { say(mut s, e.message()); return } }
-    keep(d.path, .Image, d.mode, size.w, size.h, 0, mut s, mut c)
+    let path = if d.mode == "window" && s.settings.window_background { frame_window_capture(d.path, d.rect, mut s) } else { d.path.clone() }
+    let size = raster.size(path) catch { e => { say(mut s, e.message()); return } }
+    keep(path, .Image, d.mode, size.w, size.h, 0, mut s, mut c)
 }
 
 fn finish_scroll(frames: capture.Frames, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {

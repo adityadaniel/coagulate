@@ -7,6 +7,7 @@ pub extern service Native {
     fn save(path: [u8], rgba: [u8], w: u32, h: u32, dpi: f64, kind: i32, quality: f64) -> i32 = "bs_raster_save";
     fn draw(mut premultiplied: [u8], w: u32, h: u32, nums: [f64], text: [u8]) -> i32 = "bs_raster_draw";
     fn measure(text: [u8], font_size: f64, bold: i32) -> f64 = "bs_raster_measure";
+    fn frame(window_path: [u8], background_path: [u8], out_path: [u8], pad: f64, radius: f64, shadow: i32) -> i32 = "bs_raster_frame";
 }
 
 /// A picture: RGBA8, straight alpha, sRGB, top-left origin, `w * 4` bytes in each row.
@@ -127,6 +128,21 @@ priv fn save(img: Image, path: str, kind: i32, quality: f64) needs { Native } fa
 
 /// Writes a PNG. Pixels and transparency are kept exactly.
 pub fn save_png(img: Image, path: str) needs { Native } fails { Error } { save(img, path, 0, 1.0)? }
+
+/// Puts a window picture on a background picture and writes the result as a PNG. The background fills the
+/// picture (the middle part is kept), and the window sits in the middle with rounded corners and, when
+/// `shadow` is true, a soft shadow. `pad` and `radius` are in points; the DPI of the window picture gives
+/// the pixel scale.
+pub fn frame_window(window_path: str, background_path: str, out_path: str, pad: f64, radius: f64, shadow: bool) needs { Native } fails { Error } {
+    let code = Native.frame(window_path, background_path, out_path, pad, radius, if shadow { 1 } else { 0 })
+    if code == 0 { return }
+    if code == 0 - 1 { fail .Open { path: window_path.clone() } }
+    if code == 0 - 2 { fail .Decode { path: background_path.clone() } }
+    if code == 0 - 3 { fail .Encode { path: out_path.clone() } }
+    if code == 0 - 4 { fail .Write { path: out_path.clone() } }
+    if code == 0 - 5 { fail .BadSize }
+    fail .Draw
+}
 
 /// Writes a JPEG. `quality` goes from 0.0 to 1.0. Transparent parts become white.
 pub fn save_jpg(img: Image, path: str, quality: f64) needs { Native } fails { Error } {
