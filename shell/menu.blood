@@ -127,6 +127,7 @@ pub fn standard_menu(bindings: [Binding], displays: [MenuDisplay], recents: [Men
     rows.push(bound("Launcher", "open.launcher", bindings))
     rows.push(submenu("Pinned Pictures", [item("Unlock All", "pins.unlock"), item("Close All", "pins.close")]))
     rows.push(separator())
+    rows.push(item("Set Up Shortcuts…", "open.onboarding"))
     rows.push(MenuItem { shortcut: "cmd+,", ..item("Settings…", "open.settings") })
     rows.push(MenuItem { shortcut: "cmd+q", ..item("Quit", "quit") })
     rows

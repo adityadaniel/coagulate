@@ -60,6 +60,13 @@ test "only our own temporary pictures are taken for deletion" {
     assert list.is_empty()
 }
 
+test "the screenshot keys are ready only after Coagulate has them" {
+    let s = after([])
+    assert !uses_screenshot_keys(s)
+    s.settings.use_screenshot_keys()
+    assert uses_screenshot_keys(s)
+}
+
 test "a webcam corner stays in its limits" {
     assert after([Msg.SetCorner { ix: 9 }]).settings.record.webcam_corner == 3
     assert after([Msg.SetCorner { ix: 1 }]).settings.record.webcam_corner == 1

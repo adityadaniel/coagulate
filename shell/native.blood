@@ -23,6 +23,10 @@ pub extern service Mac {
     fn choose_folder(start: [u8], prompt: [u8]) -> i32 = "bs_shell_choose_folder";
     fn toast(title: [u8], text: [u8], ms: u32) -> i32 = "bs_shell_toast";
     fn last_error(mut buf: [u8]) -> i64 = "bs_shell_last_error";
+    fn system_keys() -> i32 = "bs_shell_system_keys";
+    fn system_keys_disable(backup: [u8]) -> i32 = "bs_shell_system_keys_disable";
+    fn system_keys_restore(backup: [u8]) -> i32 = "bs_shell_system_keys_restore";
+    fn system_keys_backed_up(backup: [u8]) -> i32 = "bs_shell_system_keys_backed_up";
 }
 
 /// A macOS call that did not work. `text` says why, in words for the user.

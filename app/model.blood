@@ -5,7 +5,7 @@ pub fn product_name() -> str { "Coagulate" }
 
 /// `Anchor` is a hidden window. It stays open so that the runner can wait for native events
 /// without a visible window; without it, the runner polls all the time.
-@derive(Copy, Eq) pub enum Win { Anchor, Launcher, History, Settings, Editor { id: u64 } }
+@derive(Copy, Eq) pub enum Win { Anchor, Launcher, History, Settings, Onboarding, Editor { id: u64 } }
 
 @derive(Copy, Eq) pub enum Flag {
     Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, Shadow, Dock, Login
@@ -45,7 +45,11 @@ pub struct State {
     pub launcher: bool = false
     pub history: bool = false
     pub settings_open: bool = false
+    pub onboarding: bool = false
     pub settings: shell.Settings = shell.Settings.defaults()
+    /// The macOS screenshot shortcuts, and whether a saved copy exists to put them back.
+    pub system_keys: shell.SystemKeys = shell.SystemKeys {}
+    pub system_keys_backup: bool = false
     pub tab: u64 = 0
     pub query: str = ""
     pub filter: u64 = 0
@@ -137,6 +141,14 @@ pub fn filter_of(ix: u64) -> shell.KindFilter {
     match ix { 1 => .Only { kind: .Image }, 2 => .Only { kind: .Video }, 3 => .Only { kind: .Gif }, _ => .All }
 }
 
+/// True when Coagulate uses ⌘⇧3, ⌘⇧4 and ⌘⇧5 for the screenshot actions.
+pub fn uses_screenshot_keys(s: State) -> bool {
+    for b in shell.screenshot_bindings() {
+        if shell.shortcut_symbols(s.settings.shortcut_of(b.command)) != shell.shortcut_symbols(b.shortcut) { return false }
+    }
+    true
+}
+
 /// Gives the effects of an editor to its window, in the same order.
 fn forward(id: u64, move child: ui.Cmds<editor.Msg>, mut cmds: ui.Cmds<Msg>) {
     // `pop` gives the newest effect first.
@@ -163,6 +175,7 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Close { win } => match win {
             .Launcher => s.launcher = false, .History => s.history = false
             .Settings => s.settings_open = false, .Anchor => {}
+            .Onboarding => { s.onboarding = false; s.dirty = true }
             .Editor { .. } => s.todo.push(Msg.Close { win })
         }
         .Tab { ix } => s.tab = ix

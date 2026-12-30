@@ -182,6 +182,16 @@ pub fn default_bindings() -> Vec<Binding> {
     ]
 }
 
+/// The Coagulate shortcuts that replace the macOS screenshot shortcuts:
+/// ⌘⇧3 full screen, ⌘⇧4 area and ⌘⇧5 the launcher (like the macOS options panel).
+pub fn screenshot_bindings() -> Vec<Binding> {
+    [
+        Binding { command: "capture.fullscreen", shortcut: "cmd+shift+3" }
+        Binding { command: "capture.area", shortcut: "cmd+shift+4" }
+        Binding { command: "open.launcher", shortcut: "cmd+shift+5" }
+    ]
+}
+
 /// What is wrong with one binding.
 @derive(Eq, Show) pub enum BindingFault {
     Bad { error: ShortcutError }

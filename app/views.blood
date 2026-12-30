@@ -229,6 +229,11 @@ fn general_tab(s: State, mut v: ui.View<Msg>) {
 
 fn keys_tab(s: State, mut v: ui.View<Msg>) {
     hint(mut v, "about", "Shortcuts work in all apps. Each one needs Command, Control or Option.")
+    v.row("syskeys", ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        hint(mut v, "l", if s.system_keys.any_on() { "The macOS screenshot keys are on. Coagulate cannot use them yet." } else { "The macOS screenshot keys are off." })
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        ui.kit.button(mut v, "b", "Set up the screenshot keys…", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Run { command: "open.onboarding" })
+    }
     for b in s.settings.hotkeys {
         v.col(b.command, ui.Box { gap: 4.0 }) { mut v =>
             v.row("r", ui.Box { gap: 10.0, align: .Center }) { mut v =>
@@ -287,6 +292,62 @@ fn sharing_tab(s: State, mut v: ui.View<Msg>) {
         ui.kit.button(mut v, "keep", "Save secret in Keychain", ui.kit.ButtonStyle { size: .Sm, disabled: s.secret.is_empty() }, .Dark, Msg.SaveSecret)
     }
     toggle(mut v, s, "copylink", "Copy the link after an upload", .CopyLink)
+}
+
+fn system_key_row(mut v: ui.View<Msg>, key: str, keys: str, label: str, on: bool) {
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        ui.kit.kbd(mut v, "k", keys, .Dark)
+        body(mut v, "l", label)
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        hint(mut v, "st", if on { "On" } else { "Off" })
+    }
+}
+
+fn map_row(mut v: ui.View<Msg>, key: str, keys: str, label: str, command: str, s: State) {
+    let want = shell.shortcut_symbols(keys)
+    let now = shell.shortcut_symbols(s.settings.shortcut_of(command))
+    v.row(key, ui.Box { gap: 10.0, align: .Center }) { mut v =>
+        ui.kit.kbd(mut v, "k", want, .Dark)
+        body(mut v, "l", label)
+        v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+        if now == want { hint(mut v, "cur", "Ready") } else if now.is_empty() { hint(mut v, "cur", "Not set") } else { hint(mut v, "cur", "Now ${now}") }
+    }
+}
+
+pub fn draw_onboarding(s: State, mut v: ui.View<Msg>) {
+    let page = page_box(mut v, 14.0)
+    v.col("onboarding", page) { mut v =>
+        heading(mut v, "h", "Set up Coagulate")
+        body(mut v, "intro", "Coagulate can use the same keys as the macOS screenshot tool. Turn off the macOS keys, then Coagulate takes their place.")
+        hint(mut v, "folder", "Saved captures go to ${s.settings.save_folder}. You can change this in Settings.")
+        ui.kit.divider_h(mut v, "d1", .Dark)
+        body(mut v, "s1", "macOS screenshot keys")
+        system_key_row(mut v, "sys1", "⇧⌘3", "Save the screen as a file", s.system_keys.fullscreen)
+        system_key_row(mut v, "sys2", "⌃⇧⌘3", "Copy the screen to the clipboard", s.system_keys.copy_fullscreen)
+        system_key_row(mut v, "sys3", "⇧⌘4", "Save the selected area as a file", s.system_keys.area)
+        system_key_row(mut v, "sys4", "⌃⇧⌘4", "Copy the selected area to the clipboard", s.system_keys.copy_area)
+        system_key_row(mut v, "sys5", "⇧⌘5", "Screenshot and recording options", s.system_keys.options)
+        let all_off = s.system_keys.all_off()
+        let ready = all_off && uses_screenshot_keys(s)
+        let label = if ready { "All set" } else if all_off { "Use ⌘⇧3, ⌘⇧4 and ⌘⇧5 in Coagulate" } else { "Turn off the macOS keys and use Coagulate" }
+        v.row("sysacts", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            ui.kit.button(mut v, "replace", label, ui.kit.ButtonStyle { kind: .Primary, disabled: ready }, .Dark, Msg.Run { command: "keys.replace" })
+            ui.kit.button(mut v, "manual", "Open System Settings", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Run { command: "keys.open_settings" })
+            ui.kit.button(mut v, "check", "Check again", ui.kit.ButtonStyle { size: .Sm, kind: .Ghost }, .Dark, Msg.Run { command: "keys.refresh" })
+            if s.system_keys_backup { ui.kit.button(mut v, "restore", "Turn the macOS keys back on", ui.kit.ButtonStyle { size: .Sm }, .Dark, Msg.Run { command: "keys.restore" }) }
+        }
+        ui.kit.divider_h(mut v, "d2", .Dark)
+        body(mut v, "s2", "Coagulate keys")
+        map_row(mut v, "map1", "cmd+shift+3", "Capture full screen", "capture.fullscreen", s)
+        map_row(mut v, "map2", "cmd+shift+4", "Capture area", "capture.area", s)
+        map_row(mut v, "map3", "cmd+shift+5", "Open the launcher", "open.launcher", s)
+        hint(mut v, "copy", "⌃⇧⌘3 and ⌃⇧⌘4 copy to the clipboard. Coagulate copies each capture when \"Copy each capture to the clipboard\" is on in Settings.")
+        notice(s, mut v)
+        v.row("foot", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            v.spacer("s", .Fill, .Fixed { pt: 1.0 })
+            ui.kit.button(mut v, "done", "Start capturing", ui.kit.ButtonStyle {}, .Dark, Msg.Run { command: "onboarding.done" })
+        }
+    }
 }
 
 pub fn draw_settings(s: State, mut v: ui.View<Msg>) {
