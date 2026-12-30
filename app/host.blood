@@ -108,11 +108,10 @@ fn start_capture(command: str, mut s: State, mut c: Core) needs { Mac, std.sys.F
         let _ = capture.request_accessibility()
         say(mut s, "Scroll by hand, or permit Accessibility for automatic scrolling.")
     }
-    // With a background, the window is taken without its shadow: the background step adds its own.
-    let window_capture = match mode { .Window | .WindowId { .. } => true, _ => false }
-    let framed = window_capture && s.settings.window_background
+    // With a background, a captured window is taken without its shadow: the background step adds its own.
+    // A window can also come from the Space pick in the area overlay, so the shadow stays off in every mode.
     let options = capture.Options {
-        path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow && !framed
+        path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow && !s.settings.window_background
         delay: if command == "capture.timed" { s.settings.timer_seconds.to_i32() } else { 0 }
     }
     match try capture.start(mode, options) {

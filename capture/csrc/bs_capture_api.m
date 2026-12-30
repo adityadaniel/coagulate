@@ -61,10 +61,10 @@ static NSString *points_text(NSArray<NSValue *> *points, double scale, int64_t o
     return [out componentsJoinedByString:@";"];
 }
 
-static void write_done(CGImageRef img, double scale, CGRect global, NSString *points) {
+static void write_done(CGImageRef img, double scale, CGRect global, NSString *points, NSString *label) {
     NSError *err = nil;
     if (!bs_capture_write_png(img, scale, g_bs_path, &err)) { bs_capture_fail(err.localizedDescription); return; }
-    bs_capture_finish(@"capture.done", [NSString stringWithFormat:@"%@\t%@\t%@\t%@", g_bs_label, g_bs_path, rect_text(global), points ?: @""]);
+    bs_capture_finish(@"capture.done", [NSString stringWithFormat:@"%@\t%@\t%@\t%@", label, g_bs_path, rect_text(global), points ?: @""]);
 }
 
 static CGImageRef grab_all(BOOL cursor, NSSet *skip, BOOL skip_own, double *scale, CGRect *bounds, NSError **err) CF_RETURNS_RETAINED {
@@ -121,7 +121,8 @@ void bs_capture_live(BSMode mode, CGDirectDisplayID display, CGRect global, CGWi
             if (points) pts = points_text(points, k, px[0], px[1], px[2], px[3]);
         }
         if (!img) { bs_capture_fail(err.localizedDescription); return; }
-        write_done(img, k, at, pts);
+        // A window picked with Space in the area overlay is a window capture, also when the mode is Area.
+        write_done(img, k, at, pts, window ? @"window" : g_bs_label);
         CGImageRelease(img);
     });
 }
@@ -157,7 +158,7 @@ void bs_capture_picked(BSPick *k, BOOL headless) {
         CGImageRef all = bs_capture_image(s.cursorRgba ?: s.rgba, s.pw, s.ph);
         CGImageRef cut = CGImageCreateWithImageInRect(all, CGRectMake(ox, oy, pw, ph));
         NSString *pts = k.points ? points_text(k.points, s.scale, ox, oy, pw, ph) : nil;
-        if (cut) write_done(cut, s.scale, global, pts); else bs_capture_fail(@"The area could not be cut out");
+        if (cut) write_done(cut, s.scale, global, pts, k.windowID ? @"window" : g_bs_label); else bs_capture_fail(@"The area could not be cut out");
         CGImageRelease(cut);
         CGImageRelease(all);
     });

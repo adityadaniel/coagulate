@@ -82,7 +82,7 @@ test "space switches the area overlay to window pick and back" {
         // In area mode a click on a window does not take it. Space switches to window pick.
         let e = play(.Area, Options { path: p.clone() }, "hover 0 60 50;down 0 60 50 0 1;up 0 60 50;key 49 1 0;key 49 0 0;hover 0 60 50;down 0 60 50 0 1;up 0 60 50")
         let .Some(d) = parse_done(e.payload) else { assert false; return }
-        assert d.mode == "area"
+        assert d.mode == "window"
         assert d.rect == Rect { x: 50.0, y: 40.0, w: 120.0, h: 90.0 }
         assert Kit.mismatch(p, 100, 80, 1, 0) == 0
         // A second Space goes back to area selection.
