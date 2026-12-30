@@ -31,5 +31,16 @@ pub fn open_url(url: str) needs { Mac } fails { ShellError } { done(Mac.open_url
 /// Asks for a folder. Events: `folder.picked` with the path, or `folder.cancel`.
 pub fn choose_folder(start: str, prompt: str) needs { Mac } fails { ShellError } { done(Mac.choose_folder(start, prompt))? }
 
+/// Asks for a picture file. Events: `image.picked` with the path, or `image.cancel`.
+pub fn choose_image(start: str, prompt: str) needs { Mac } fails { ShellError } { done(Mac.choose_image(start, prompt))? }
+
+/// The desktop wallpaper of the display at `x`, `y` (global points, top-left origin), or `.None`.
+pub fn wallpaper(x: f64, y: f64) -> Option<str> needs { Mac } {
+    let buf: Vec<u8> = Vec.filled(4096, 0u8)
+    let n = Mac.wallpaper(x, y, mut buf)
+    if n <= 0 { return .None }
+    .Some(std.text.from_utf8_lossy(buf.view_of()[0..n.to_u64()]))
+}
+
 /// Shows a short message near the bottom of the screen. It does not take the focus.
 pub fn toast(title: str, text: str, ms: u32 = 2200) needs { Mac } fails { ShellError } { done(Mac.toast(title, text, ms))? }

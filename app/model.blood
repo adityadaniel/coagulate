@@ -8,10 +8,10 @@ pub fn product_name() -> str { "Coagulate" }
 @derive(Copy, Eq) pub enum Win { Anchor, Launcher, History, Settings, Editor { id: u64 } }
 
 @derive(Copy, Eq) pub enum Flag {
-    Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, Shadow, Dock, Login
+    Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, Shadow, WindowBg, Dock, Login
     Mic, SystemAudio, Webcam, RecCursor, Halo, Clicks, Keys, CamRound, PinFade, GifLoop, UploadOn, CopyLink
 }
-@derive(Copy, Eq) pub enum Number { Quality, Timer, Keep, RecFps, GifFps, GifWidth }
+@derive(Copy, Eq) pub enum Number { Quality, Timer, Keep, QuickSeconds, RecFps, GifFps, GifWidth }
 @derive(Copy, Eq) pub enum Text { Naming, Endpoint, Bucket, Zone, Prefix, KeyId, PublicUrl, Secret }
 @derive(Copy, Eq) pub enum Act { Open, Copy, Pin, Upload, Gif, Trim, Reveal, ReadText, Forget, Delete }
 
@@ -87,6 +87,7 @@ pub fn flag_of(s: shell.Settings, f: Flag) -> bool {
     match f {
         .Sounds => s.sounds, .CopyAfter => s.copy_after_capture, .SaveAfter => s.save_after_capture
         .QuickPanel => s.show_quick_panel, .Cursor => s.include_cursor, .Shadow => s.window_shadow
+        .WindowBg => s.window_background
         .Dock => s.show_dock_icon, .Login => s.launch_at_login
         .Mic => s.record.microphone, .SystemAudio => s.record.system_audio, .Webcam => s.record.webcam
         .RecCursor => s.record.cursor, .Halo => s.record.halo, .Clicks => s.record.clicks
@@ -100,6 +101,7 @@ pub fn flip(mut s: shell.Settings, f: Flag) {
     match f {
         .Sounds => s.sounds = on, .CopyAfter => s.copy_after_capture = on, .SaveAfter => s.save_after_capture = on
         .QuickPanel => s.show_quick_panel = on, .Cursor => s.include_cursor = on, .Shadow => s.window_shadow = on
+        .WindowBg => s.window_background = on
         .Dock => s.show_dock_icon = on, .Login => s.launch_at_login = on
         .Mic => s.record.microphone = on, .SystemAudio => s.record.system_audio = on, .Webcam => s.record.webcam = on
         .RecCursor => s.record.cursor = on, .Halo => s.record.halo = on, .Clicks => s.record.clicks = on
@@ -110,7 +112,7 @@ pub fn flip(mut s: shell.Settings, f: Flag) {
 
 pub fn number_of(s: shell.Settings, n: Number) -> u64 {
     match n {
-        .Quality => s.jpeg_quality, .Timer => s.timer_seconds, .Keep => s.history_limit
+        .Quality => s.jpeg_quality, .Timer => s.timer_seconds, .Keep => s.history_limit, .QuickSeconds => s.quick_panel_seconds
         .RecFps => s.record.fps, .GifFps => s.gif.fps, .GifWidth => s.gif.max_width
     }
 }
@@ -118,7 +120,7 @@ pub fn number_of(s: shell.Settings, n: Number) -> u64 {
 pub fn set_number(mut s: shell.Settings, n: Number, value: f32) {
     let v = std.num.max(value + 0.5, 0.0).to_u64()
     match n {
-        .Quality => s.jpeg_quality = v, .Timer => s.timer_seconds = v, .Keep => s.history_limit = v
+        .Quality => s.jpeg_quality = v, .Timer => s.timer_seconds = v, .Keep => s.history_limit = v, .QuickSeconds => s.quick_panel_seconds = v
         .RecFps => s.record.fps = v, .GifFps => s.gif.fps = v, .GifWidth => s.gif.max_width = v
     }
     s.normalize()

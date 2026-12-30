@@ -1,6 +1,7 @@
-// App state, launch at login, sounds, Finder, the folder picker and the toast.
+// App state, launch at login, sounds, Finder, the folder and picture pickers, the wallpaper and the toast.
 #import "bs_shell.h"
 #import <ServiceManagement/ServiceManagement.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 static NSString *g_error;
 
@@ -142,6 +143,57 @@ int bs_shell_choose_folder(const uint8_t *start, size_t sn, const uint8_t *promp
             else bs_post("folder.cancel", "");
         }];
         return 0;
+    }
+}
+
+static NSOpenPanel *g_open_image;
+
+// Asks for a picture file. Posts `image.picked` with its path, or `image.cancel`.
+int bs_shell_choose_image(const uint8_t *start, size_t sn, const uint8_t *prompt, size_t pn) {
+    if (off_main()) return -1;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        if (g_open_image) { [g_open_image makeKeyAndOrderFront:nil]; return 0; }
+        NSOpenPanel *panel = [NSOpenPanel openPanel];
+        panel.canChooseFiles = YES;
+        panel.canChooseDirectories = NO;
+        panel.allowsMultipleSelection = NO;
+        panel.allowedContentTypes = @[UTTypeImage];
+        NSString *message = bs_text(prompt, pn);
+        if (message.length) panel.message = message;
+        NSString *from = bs_text(start, sn);
+        BOOL dir = NO;
+        if ([NSFileManager.defaultManager fileExistsAtPath:from isDirectory:&dir] && dir) panel.directoryURL = [NSURL fileURLWithPath:from];
+        g_open_image = panel;
+        [NSApp activateIgnoringOtherApps:YES];
+        [panel beginWithCompletionHandler:^(NSModalResponse r) {
+            NSString *path = panel.URL.path;
+            g_open_image = nil;
+            if (r == NSModalResponseOK && path) bs_post("image.picked", path.UTF8String);
+            else bs_post("image.cancel", "");
+        }];
+        return 0;
+    }
+}
+
+// The desktop wallpaper of the display at `x`, `y` (global points, top-left origin). 0 when there is none.
+int64_t bs_shell_wallpaper(double x, double y, uint8_t *buf, size_t cap) {
+    @autoreleasepool {
+        NSScreen *main_screen = NSScreen.screens.firstObject;
+        if (!main_screen) return 0;
+        // Cocoa puts the origin at the bottom left of the main display.
+        NSPoint p = NSMakePoint(x, NSMaxY(main_screen.frame) - y);
+        NSScreen *screen = nil;
+        for (NSScreen *s in NSScreen.screens) if (NSMouseInRect(p, s.frame, NO)) { screen = s; break; }
+        if (!screen) screen = main_screen;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        NSURL *url = [NSWorkspace.sharedWorkspace desktopImageURLForScreen:screen];
+#pragma clang diagnostic pop
+        NSData *d = [url.path dataUsingEncoding:NSUTF8StringEncoding];
+        if (!d.length || d.length > cap) return 0;
+        memcpy(buf, d.bytes, d.length);
+        return (int64_t)d.length;
     }
 }
 
