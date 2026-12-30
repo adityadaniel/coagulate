@@ -393,7 +393,7 @@ test "the export has the marks and the crop, and equals the preview" {
         g.drag(220.0, 120.0, 220.0, 120.0)
         g.input(.Commit { text: "Word" })
         g.key(.Enter)
-        let .Ok(full) = try export_image(g.s) else { assert false; return }
+        let .Ok(full) = try export_image(mut g.s) else { assert false; return }
         assert full.w == 400 && full.h == 300
         let .Some(p) = std.mem.replace(mut g.s.preview, .None) else { assert false; return }
         let drawn = try p.draw(g.s.doc.draw_ops_without(0).view_of())
@@ -403,7 +403,7 @@ test "the export has the marks and the crop, and equals the preview" {
         g.letter('c')
         g.drag(90.0, 90.0, 210.0, 210.0)
         g.key(.Enter)
-        let .Ok(part) = try export_image(g.s) else { assert false; return }
+        let .Ok(part) = try export_image(mut g.s) else { assert false; return }
         let c = g.s.doc.export_rect()
         assert part.w == c.w.to_u64() && part.h == c.h.to_u64()
         let x = 100 - c.x.to_u64()
@@ -463,4 +463,131 @@ test "hidden blur marks give a warning that stays until they show again" {
     assert g.s.is_exposed() && g.scene.rect_of(warning) is .Some(_)
     g.click(warning.child("show"))
     assert !g.s.is_exposed() && g.scene.rect_of(warning) is .None
+}
+
+test "the background tool puts the picture on a colour and the preview equals the export" {
+    provide { raster.Native, ui.WindowHost } {
+        let g = blank_rig()
+        g.letter('r')
+        g.drag(100.0, 100.0, 200.0, 200.0)
+        g.click(ui.key("editor").child("mid").child("panel").child("fill"))
+        g.letter('g')
+        assert g.s.bg_open && g.s.bg.backdrop is .Gradient { index: 0 }
+        assert g.scene.rect_of(ui.key("editor").child("mid").child("panel").child("bghead")) is .Some(_)
+        let c = ui.Cmds.new<Msg>()
+        update(mut g.s, .BgColor(0x2244AA), mut c)
+        update(mut g.s, .BgShadow(0.0), mut c)
+        update(mut g.s, .BgCorners(0.0), mut c)
+        update(mut g.s, .BgPadding(0.25), mut c)
+        // 400 by 300, shorter side 300, padding 75: 550 by 450.
+        assert g.s.bg_layout.w == 550 && g.s.bg_layout.h == 450
+        let .Ok(full) = try export_image(mut g.s) else { assert false; return }
+        assert full.w == 550 && full.h == 450
+        // The corner is the backdrop and the middle is the white picture with the red mark.
+        assert raster.Image.pixel(full, 0, 0) == 0x2244AAFFu32
+        assert raster.Image.pixel(full, 400, 225) == 0xFFFFFFFFu32
+        assert raster.Image.pixel(full, 225, 225) == 0xE5484DFFu32
+        // The preview paints the same pixels.
+        prepare(mut g.s)
+        let .Some(p) = std.mem.replace(mut g.s.preview, .None) else { assert false; return }
+        let ops = raster.shifted_ops(g.s.doc.draw_ops().view_of(), g.s.bg_dx, g.s.bg_dy)
+        assert (try p.draw(ops.view_of())) is .Ok(_)
+        assert p.image.rgba == full.rgba
+        g.s.preview = .Some(move p)
+        // Another tool keeps the background and closes the panel.
+        g.letter('r')
+        assert !g.s.bg_open && g.s.bg_visible()
+        // No background gives the plain picture again.
+        g.letter('g')
+        update(mut g.s, .BgNone, mut c)
+        let .Ok(plain) = try export_image(mut g.s) else { assert false; return }
+        assert plain.w == 400 && plain.h == 300
+    }
+}
+
+test "background ratio and alignment move the picture on the canvas" {
+    let g = blank_rig()
+    g.letter('g')
+    let c = ui.Cmds.new<Msg>()
+    update(mut g.s, .BgPadding(0.0), mut c)
+    update(mut g.s, .BgShadow(0.0), mut c)
+    update(mut g.s, .BgRatio(1), mut c)
+    update(mut g.s, .BgAlign(0), mut c)
+    assert g.s.bg_layout.w == 400 && g.s.bg_layout.h == 400
+    assert g.s.bg_layout.src_x == 0.0 && g.s.bg_layout.src_y == 0.0
+    update(mut g.s, .BgAlign(8), mut c)
+    assert g.s.bg_layout.src_x == 0.0 && g.s.bg_layout.src_y == 100.0
+    // The canvas shows the composed picture: the white source sits at its output pixel.
+    let (x, y) = g.s.viewport(g.s.canvas).to_view(200.0 - g.s.frame().x, 300.0 - g.s.frame().y)
+    assert x >= 0.0 && y >= 0.0
+}
+
+test "the background panel controls change the settings" {
+    let g = blank_rig()
+    g.letter('g')
+    let panel = ui.key("editor").child("mid").child("panel").child("bgscroll")
+    let colors = g.rect(panel.child("bgcolors"))
+    g.input(.Down { x: colors.x + 11.0, y: colors.y + 11.0 })
+    g.input(.Up { x: colors.x + 11.0, y: colors.y + 11.0 })
+    assert g.s.bg.backdrop is .Color { rgb: 0xFFFFFF }
+    g.input(.Down { x: colors.x + 7.0 * 26.0 + 11.0, y: colors.y + 11.0 })
+    g.input(.Up { x: colors.x + 7.0 * 26.0 + 11.0, y: colors.y + 11.0 })
+    assert g.s.bg.backdrop is .Color { rgb: 0x1E1B4B }
+    let blurs = g.rect(panel.child("blurs"))
+    g.input(.Down { x: blurs.x + 2.0 * 50.0 + 22.0, y: blurs.y + 22.0 })
+    g.input(.Up { x: blurs.x + 2.0 * 50.0 + 22.0, y: blurs.y + 22.0 })
+    assert g.s.bg.backdrop is .Blur { strength: 2 }
+    let view = g.rect(ui.key("editor").child("mid").child("panel").child("bgscroll"))
+    g.input(.Wheel { x: view.x + 100.0, y: view.y + 200.0, dy: 400.0 })
+    let ratios = g.rect(panel.child("ratios"))
+    g.input(.Down { x: ratios.x + 1.0 * 50.0 + 23.0, y: ratios.y + 12.0 })
+    g.input(.Up { x: ratios.x + 1.0 * 50.0 + 23.0, y: ratios.y + 12.0 })
+    assert g.s.bg.ratio is .Square
+    let align = g.rect(panel.child("align"))
+    g.input(.Down { x: align.x + 2.0 * 30.0 + 13.0, y: align.y + 2.0 * 30.0 + 13.0 })
+    g.input(.Up { x: align.x + 2.0 * 30.0 + 13.0, y: align.y + 2.0 * 30.0 + 13.0 })
+    assert g.s.bg.align is .BottomRight
+    g.click(panel.child("bgbal"))
+    assert g.s.bg.balance
+}
+
+test "the background rail button toggles the panel and keeps the picture" {
+    let g = blank_rig()
+    let hit = ui.key("editor").child("mid").child("rail").child("Background").child("hit")
+    g.click(hit)
+    assert g.s.bg_open && g.s.bg.backdrop is .Gradient { index: 0 }
+    g.click(hit)
+    assert !g.s.bg_open
+    // The background stays when the panel closes.
+    assert g.s.bg_visible()
+}
+
+test "a crop sits inside the background at the right place" {
+    provide { raster.Native, ui.WindowHost } {
+        let g = blank_rig()
+        g.letter('c')
+        g.drag(100.0, 50.0, 300.0, 250.0)
+        g.key(.Enter)
+        g.letter('g')
+        let c = ui.Cmds.new<Msg>()
+        update(mut g.s, .BgColor(0x000000), mut c)
+        update(mut g.s, .BgShadow(0.0), mut c)
+        update(mut g.s, .BgCorners(0.0), mut c)
+        update(mut g.s, .BgPadding(0.1), mut c)
+        // The crop is 200 by 200, padding 20: 240 by 240.
+        assert g.s.bg_layout.w == 240 && g.s.bg_layout.h == 240
+        let .Ok(full) = try export_image(mut g.s) else { assert false; return }
+        assert full.w == 240 && full.h == 240
+        // Output pixel (0, 0) is the backdrop; (120, 120) is the middle of the white crop.
+        assert raster.Image.pixel(full, 0, 0) == 0x000000FFu32
+        assert raster.Image.pixel(full, 120, 120) == 0xFFFFFFFFu32
+        // The canvas maps source pixels through the crop and the padding.
+        let f = g.s.frame()
+        assert f.x == 80.0 && f.y == 30.0
+        prepare(mut g.s)
+        let .Some(p) = std.mem.replace(mut g.s.preview, .None) else { assert false; return }
+        let ops = raster.shifted_ops(g.s.doc.draw_ops().view_of(), g.s.bg_dx, g.s.bg_dy)
+        assert (try p.draw(ops.view_of())) is .Ok(_)
+        assert p.image.rgba == full.rgba
+    }
 }

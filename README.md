@@ -15,7 +15,9 @@ editor for marks and text.
   rounded corners. Turn this off to get the usual window picture.
 - **Recording:** video with microphone, Mac sound, webcam, pointer and click effects. Trim and GIF export.
 - **Editor:** arrows, lines, shapes, pen, text, blur, pixelate, highlighter, magnifier, step numbers,
-  emoji and crop, with undo. It can find and blur sensitive text.
+  emoji and crop, with undo. It can find and blur sensitive text. The Background tool puts the picture
+  on a gradient wallpaper, a blurred copy of the picture, your own picture, or a plain color, with
+  padding, inset, auto-balance, shadow, corners, alignment and an output ratio.
 - **Sharing:** clipboard, PNG or JPG files, drag and drop, share sheet, pinned pictures, text
   recognition, and upload with a link. A new capture shows a small quick panel in the corner, and
   closes it after a time that you set.

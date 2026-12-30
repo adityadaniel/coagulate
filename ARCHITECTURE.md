@@ -12,7 +12,7 @@ Each package is a folder at the root. One owner writes each folder.
 |---|---|---|
 | `native` | Event queue, display and permission queries | 1 |
 | `annotate` | Pure Blood document model, tools, undo, hit-test, controls, draw ops | 9-13 |
-| `raster` | Image load, save, crop, mask, blur, pixelate, stitch, draw-op rendering | 3, 5, 10-12, 15 |
+| `raster` | Image load, save, crop, mask, blur, pixelate, stitch, draw-op rendering, backgrounds | 3, 5, 10-12, 15 |
 | `capture` | Screen capture, selection overlay, lasso, countdown, scroll capture | 2-5, 19 |
 | `record` | Video, microphone, webcam, cursor and click effects, GIF, trim | 6-8 |
 | `share` | Pin panels, clipboard, drag, share sheet, OCR, sensitive text, upload | 13-17 |
@@ -116,6 +116,7 @@ raster.size(path) ; raster.load(path) -> Image { w, h, rgba } ; raster.save_png 
 raster.render(source: Image, ops: [annotate.DrawOp]) -> Image    // exact export picture
 raster.crop, mask_polygon, blur_rect, pixelate_rect, stitch_vertical, detect_rects
 raster.frame_window(window_path, background_path, out_path, pad, radius, shadow)  // window on a background
+raster.Background ; raster.layout(w, h, bg, content) -> Layout ; raster.compose(source, bg, picture) -> Framed
 
 // capture
 capture.start(mode, options)      // posts capture.done / cancel / error

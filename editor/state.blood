@@ -20,6 +20,8 @@ pub enum Request {
     Ocr { source: str }
     /// Find sensitive text in `source`, then call `apply_sensitive`.
     HideSensitive { source: str }
+    /// Ask for a picture for the background of the picture in the editor.
+    PickBackground
     Close
 }
 
@@ -82,6 +84,24 @@ pub struct State {
     /// The press point of the highlighter.
     priv pressed: Option<annotate.Point> = .None
     priv saved_revision: u64 = 0
+    /// True while the Background tool shows its panel.
+    priv bg_open: bool = false
+    priv bg: raster.Background = raster.Background {}
+    /// The picture that the editor opened, kept while a background is in use.
+    priv bg_source: Option<raster.Image> = .None
+    /// The picture that the user picked for the backdrop.
+    priv bg_picture: Option<raster.Image> = .None
+    priv bg_picture_name: str = ""
+    priv bg_content: raster.Content = raster.Content {}
+    priv bg_layout: raster.Layout = raster.Layout {}
+    /// Where the source picture sits in the composed picture, in output pixels.
+    priv bg_dx: f64 = 0.0
+    priv bg_dy: f64 = 0.0
+    /// True when the preview must be built again from the source and the background.
+    priv bg_stale: bool = false
+    priv bg_hex: ui.TextField = ui.TextField {}
+    /// Four colours of the picture, for the Blurred tiles.
+    priv bg_samples: [u32; 4] = [0x4A4A52, 0x5E5E66, 0x3A3A42, 0x52525A]
 }
 
 /// A point in the canvas, in view points.
@@ -163,16 +183,27 @@ pub fn apply_sensitive(mut s: State, rects: [annotate.Rect]) {
     else { notify(mut s, "${n} areas are now blurred", .Good) }
 }
 
-/// The exact picture to copy, save or share: annotations painted, then cropped.
-pub fn export_image(s: State) -> raster.Image needs { raster.Native } fails { raster.Error } {
+/// The exact picture to copy, save or share: annotations painted, then cropped, then on the background.
+pub fn export_image(mut s: State) -> raster.Image needs { raster.Native } fails { raster.Error } {
+    if !s.ready() { fail .Decode { path: s.path.clone() } }
+    if s.bg_visible() && s.bg_source.is_none() { ensure_source(mut s) }
+    if s.bg_source is .Some(src) {
+        let full = raster.render(src, s.doc.draw_ops().view_of())?
+        let base = if s.doc.crop() is .Some(r) { raster.crop(full, r)? } else { full }
+        if s.bg_visible() {
+            let framed = raster.compose(base, s.bg, s.bg_picture)?
+            return framed.image
+        }
+        return base
+    }
     let .Some(p) = s.preview else { fail .Decode { path: s.path.clone() } }
     raster.render_cropped(p.source(), s.doc.draw_ops().view_of(), s.doc.crop())?
 }
 
 /// Writes `export_image`. A name that ends in `.jpg` or `.jpeg` gives a JPEG, all others a PNG.
 /// `quality` is 0.0 to 1.0 and is only for JPEG.
-pub fn export_to(s: State, path: str, quality: f64) needs { raster.Native } fails { raster.Error } {
-    let img = export_image(s)?
+pub fn export_to(mut s: State, path: str, quality: f64) needs { raster.Native } fails { raster.Error } {
+    let img = export_image(mut s)?
     if path.ends_with(".jpg") || path.ends_with(".jpeg") || path.ends_with(".JPG") { raster.save_jpg(img, path, quality)? }
     else { raster.save_png(img, path)? }
 }
@@ -191,9 +222,177 @@ pub fn State.is_exposed(s: State) -> bool {
     false
 }
 
-/// The part of the image that the canvas shows: all of it while the user crops.
+/// True when the composed picture with its background shows on the canvas.
+pub fn State.bg_visible(s: State) -> bool { !(s.bg.backdrop is .None) && !(s.tool is .Crop) }
+
+/// The part of the preview picture that the canvas shows, in preview pixels.
+fn State.preview_rect(s: State) -> annotate.Rect {
+    if s.bg_visible() {
+        annotate.Rect { x: 0.0, y: 0.0, w: s.bg_layout.w.to_f64(), h: s.bg_layout.h.to_f64() }
+    } else if s.tool is .Crop {
+        annotate.Rect { x: 0.0, y: 0.0, w: s.doc.w, h: s.doc.h }
+    } else {
+        s.doc.export_rect()
+    }
+}
+
+/// The part of the source picture that the canvas shows: all of it while the user crops.
 fn State.frame(s: State) -> annotate.Rect {
-    if s.tool is .Crop { annotate.Rect { x: 0.0, y: 0.0, w: s.doc.w, h: s.doc.h } } else { s.doc.export_rect() }
+    if s.bg_visible() {
+        let crop = s.doc.export_rect()
+        annotate.Rect {
+            x: crop.x - s.bg_layout.src_x, y: crop.y - s.bg_layout.src_y
+            w: s.bg_layout.w.to_f64(), h: s.bg_layout.h.to_f64()
+        }
+    } else if s.tool is .Crop {
+        annotate.Rect { x: 0.0, y: 0.0, w: s.doc.w, h: s.doc.h }
+    } else {
+        s.doc.export_rect()
+    }
+}
+
+/// Keeps the source picture and its visible box, for the background work.
+priv fn ensure_source(mut s: State) needs { raster.Native } {
+    if s.bg_source.is_some() { return }
+    let .Some(p) = s.preview else { return }
+    let src = p.source_copy()
+    s.bg_content = raster.content_bounds(src)
+    s.bg_samples = sample_quadrants(src)
+    s.bg_source = .Some(move src)
+    refresh_layout(mut s)
+}
+
+/// Builds the preview again when the background or the crop changed.
+pub fn prepare(mut s: State) needs { raster.Native } {
+    if !s.ready() { return }
+    // The source copy and the content scan are only for editors that use a background.
+    if s.bg_source.is_some() || s.bg_open || !(s.bg.backdrop is .None) {
+        ensure_source(mut s)
+        if s.bg_stale { rebuild_backdrop(mut s) }
+    }
+}
+
+/// Recomputes the place of the picture for the current settings. The preview is built again later.
+fn refresh_layout(mut s: State) {
+    if !s.ready() { return }
+    let crop = s.doc.export_rect()
+    let cw = crop.w.to_u64()
+    let ch = crop.h.to_u64()
+    let content = if s.bg.balance && s.bg_content.w > 0 {
+        // The visible box of the source, moved into the cropped picture and kept inside it.
+        let x0 = std.num.max(s.bg_content.x.to_f64(), crop.x)
+        let y0 = std.num.max(s.bg_content.y.to_f64(), crop.y)
+        let x1 = std.f64.min((s.bg_content.x + s.bg_content.w).to_f64(), crop.x + crop.w)
+        let y1 = std.f64.min((s.bg_content.y + s.bg_content.h).to_f64(), crop.y + crop.h)
+        if x1 > x0 && y1 > y0 {
+            raster.Content { x: (x0 - crop.x).to_u64(), y: (y0 - crop.y).to_u64(), w: (x1 - x0).to_u64(), h: (y1 - y0).to_u64() }
+        } else {
+            raster.Content { x: 0, y: 0, w: cw, h: ch }
+        }
+    } else {
+        raster.Content { x: 0, y: 0, w: cw, h: ch }
+    }
+    s.bg_layout = raster.layout(cw, ch, s.bg, content)
+    s.bg_stale = true
+    s.texture.stale = true
+}
+
+/// Marks the preview for a new build, for example when the crop tool shows the plain picture.
+priv fn mark_bg_stale(mut s: State) {
+    s.bg_stale = true
+    s.texture.stale = true
+}
+
+/// Builds the preview picture: the plain source, or the source on its background.
+priv fn rebuild_backdrop(mut s: State) needs { raster.Native } {
+    let .Some(src) = s.bg_source else { return }
+    if !s.bg_visible() {
+        s.preview = .Some(raster.Preview.new(src.clone()))
+        s.bg_dx = 0.0
+        s.bg_dy = 0.0
+        s.bg_stale = false
+        s.texture.stale = true
+        return
+    }
+    let crop = s.doc.export_rect()
+    let base = if s.doc.crop() is .Some(r) {
+        match try raster.crop(src, r) {
+            .Ok(c) => c
+            .Err(_) => src.clone()
+        }
+    } else {
+        src.clone()
+    }
+    match try raster.compose(base, s.bg, s.bg_picture) {
+        .Ok(framed) => {
+            let lx = framed.layout.src_x
+            let ly = framed.layout.src_y
+            s.bg_layout = framed.layout
+            s.bg_dx = lx - crop.x
+            s.bg_dy = ly - crop.y
+            s.preview = .Some(raster.Preview.new(framed.image))
+        }
+        .Err(e) => {
+            notify(mut s, e.message(), .Bad)
+            s.preview = .Some(raster.Preview.new(src.clone()))
+            s.bg_dx = 0.0
+            s.bg_dy = 0.0
+        }
+    }
+    s.bg_stale = false
+    s.texture.stale = true
+}
+
+/// Sets the picture for the background from a file.
+pub fn set_background_picture(mut s: State, path: str) needs { raster.Native } {
+    ensure_source(mut s)
+    match try raster.load(path) {
+        .Ok(img) => {
+            s.bg_picture = .Some(move img)
+            s.bg_picture_name = std.path.file_name(path) ?? path.clone()
+            s.bg.backdrop = .Picture
+            s.bg_open = true
+            refresh_layout(mut s)
+            notify(mut s, "Background picture: ${s.bg_picture_name}", .Good)
+        }
+        .Err(e) => notify(mut s, e.message(), .Bad)
+    }
+}
+
+/// Four average colours of the picture, one for each quarter, for the Blurred tiles.
+priv fn sample_quadrants(img: raster.Image) -> [u32; 4] {
+    let out: [u32; 4] = [0x4A4A52, 0x5E5E66, 0x3A3A42, 0x52525A]
+    if img.w == 0 || img.h == 0 { return out }
+    let d = img.rgba.view_of()
+    for q in 0..4u64 {
+        let x0 = if q % 2 == 0 { 0 } else { img.w / 2 }
+        let x1 = if q % 2 == 0 { img.w / 2 } else { img.w }
+        let y0 = if q / 2 == 0 { 0 } else { img.h / 2 }
+        let y1 = if q / 2 == 0 { img.h / 2 } else { img.h }
+        let step_x = std.num.max((x1 - x0) / 12, 1)
+        let step_y = std.num.max((y1 - y0) / 12, 1)
+        let r: u64 = 0
+        let g: u64 = 0
+        let b: u64 = 0
+        let n: u64 = 0
+        let y = y0
+        while y < y1 {
+            let x = x0
+            while x < x1 {
+                let i = (y * img.w + x) * 4
+                r += d[i].to_u64()
+                g += d[i + 1].to_u64()
+                b += d[i + 2].to_u64()
+                n += 1
+                x += step_x
+            }
+            y += step_y
+        }
+        if n > 0 {
+            out[q] = (((r / n).to_u32() << 16) | ((g / n).to_u32() << 8) | (b / n).to_u32())
+        }
+    }
+    out
 }
 
 fn State.viewport(s: State, size: CanvasSize) -> Viewport {

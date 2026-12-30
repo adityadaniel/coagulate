@@ -1,0 +1,112 @@
+namespace raster
+
+priv fn flat(w: u64, h: u64, rgb: u32) -> Image { Image.filled(w, h, rgb, 255u8) }
+
+test "a background keeps the picture shape with even padding" {
+    let bg = Background { backdrop: .Color { rgb: 0x000000 }, padding: 0.1, shadow: 0.0, corners: 0.0 }
+    let l = layout(200, 100, bg, Content { x: 0, y: 0, w: 200, h: 100 })
+    // The shorter side is 100, so the padding is 10 on every side.
+    assert l.w == 220 && l.h == 120
+    assert l.pad_px == 10.0 && l.card_x == 10.0 && l.card_y == 10.0
+    assert l.src_x == 10.0 && l.src_y == 10.0
+}
+
+test "a fixed ratio grows the canvas and the alignment places the picture" {
+    let bg = Background { backdrop: .Color { rgb: 0x000000 }, padding: 0.0, shadow: 0.0, corners: 0.0, ratio: .Square, align: .BottomRight }
+    let l = layout(200, 100, bg, Content { x: 0, y: 0, w: 200, h: 100 })
+    assert l.w == 200 && l.h == 200
+    assert l.src_x == 0.0 && l.src_y == 100.0
+    let c = layout(200, 100, Background { ratio: .Square, align: .Center, ..bg }, Content { x: 0, y: 0, w: 200, h: 100 })
+    assert c.src_x == 0.0 && c.src_y == 50.0
+}
+
+test "the inset puts space between the picture and its shadow card" {
+    let bg = Background { backdrop: .Color { rgb: 0x000000 }, padding: 0.1, inset: 0.1, shadow: 0.0, corners: 0.0 }
+    let l = layout(200, 100, bg, Content { x: 0, y: 0, w: 200, h: 100 })
+    assert l.inset_px == 10.0 && l.pad_px == 10.0
+    assert l.card_w == 220.0 && l.card_h == 120.0
+    assert l.w == 240 && l.h == 140
+    assert l.src_x == 20.0 && l.src_y == 20.0
+}
+
+test "auto-balance uses the visible content box" {
+    let bg = Background { backdrop: .Color { rgb: 0x000000 }, padding: 0.1, shadow: 0.0, corners: 0.0, balance: true }
+    let l = layout(200, 100, bg, Content { x: 50, y: 20, w: 100, h: 60 })
+    // The shorter side of the content is 60: padding 6.
+    assert l.pad_px == 6.0
+    assert l.w == 112 && l.h == 72
+    // The content starts at 6; the source starts at 6 - 50.
+    assert l.src_x == 0.0 - 44.0 && l.src_y == 0.0 - 14.0
+}
+
+test "a colour backdrop fills the output and the picture covers its card" {
+    provide { Native } {
+        let src = flat(20, 10, 0xFF0000)
+        let bg = Background { backdrop: .Color { rgb: 0x0000FF }, padding: 0.5, shadow: 0.0, corners: 0.0 }
+        let f = compose(src, bg, .None)?
+        assert f.image.w == 30 && f.image.h == 20
+        assert f.layout.src_x == 5.0 && f.layout.src_y == 5.0
+        // The corner is the backdrop.
+        let corner = Image.pixel(f.image, 0, 0)
+        assert corner == 0x0000FFFFu32
+        // The middle is the picture.
+        let mid = Image.pixel(f.image, 15, 10)
+        assert mid == 0xFF0000FFu32
+    }
+}
+
+test "rounded corners and a shadow change the pixels around the picture" {
+    provide { Native } {
+        let src = flat(200, 100, 0xFF0000)
+        let plain = Background { backdrop: .Color { rgb: 0xFFFFFF }, padding: 0.5, shadow: 0.0, corners: 0.0 }
+        let soft = Background { backdrop: .Color { rgb: 0xFFFFFF }, padding: 0.5, shadow: 0.0, corners: 0.5 }
+        let a = compose(src, plain, .None)?
+        let b = compose(src, soft, .None)?
+        // The top-left pixel of the picture is red without corners and backdrop with corners.
+        let p = Image.pixel(a.image, 50, 50)
+        let q = Image.pixel(b.image, 50, 50)
+        assert p == 0xFF0000FFu32
+        assert q == 0xFFFFFFFFu32
+        let dark = Background { backdrop: .Color { rgb: 0xFFFFFF }, padding: 0.5, shadow: 1.0, corners: 0.0 }
+        let c = compose(src, dark, .None)?
+        // The shadow shows below the picture.
+        let s = Image.pixel(c.image, 150, 155)
+        assert (s & 255) == 255 && ((s >> 24) & 255) < 240
+    }
+}
+
+test "a gradient and a blurred backdrop fill the output" {
+    provide { Native } {
+        let src = flat(20, 10, 0x204060)
+        let g = compose(src, Background { backdrop: .Gradient { index: 0 }, padding: 0.0, shadow: 0.0, corners: 0.0 }, .None)?
+        assert g.image.w == 20 && g.image.h == 10
+        let b = compose(src, Background { backdrop: .Blur { strength: 2 }, padding: 0.0, shadow: 0.0, corners: 0.0 }, .None)?
+        assert b.image.w == 20 && b.image.h == 10
+    }
+}
+
+test "the visible box of a picture with clear edges" {
+    provide { Native } {
+        let img = Image.filled(20, 10, 0x000000, 0u8)
+        for y in 3..7u64 {
+            for x in 5..15u64 {
+                let i = (y * 20 + x) * 4
+                img.rgba[i + 3] = 255
+            }
+        }
+        let c = content_bounds(img)
+        assert c.x == 5 && c.y == 3 && c.w == 10 && c.h == 4
+    }
+}
+
+test "shifted operations move every point and box" {
+    let ops: [annotate.DrawOp] = [
+        .FillRect { rect: annotate.Rect { x: 1.0, y: 2.0, w: 3.0, h: 4.0 }, radius: 0.0, color: 0xFF0000, opacity: 1.0 }
+        .StrokePath { points: [annotate.Point { x: 1.0, y: 1.0 }], width: 2.0, color: 0x00FF00, opacity: 1.0 }
+    ]
+    let moved = shifted_ops(ops, 10.0, 20.0)
+    let .FillRect { rect, .. } = moved[0] else { assert false; return }
+    assert rect.x == 11.0 && rect.y == 22.0
+    let .StrokePath { points, .. } = moved[1] else { assert false; return }
+    assert points[0].x == 11.0 && points[0].y == 21.0
+}

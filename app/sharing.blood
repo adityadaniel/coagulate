@@ -171,7 +171,7 @@ fn export_editor(ix: u64, mut s: State, mut c: Core) -> Option<str> needs { rast
         editor.notify(mut s.editors[ix].state, "The temporary folder cannot be used.", .Bad)
         return .None
     }
-    if (try editor.export_to(s.editors[ix].state, out, 1.0)) is .Err(e) { editor.notify(mut s.editors[ix].state, e.message(), .Bad); return .None }
+    if (try editor.export_to(mut s.editors[ix].state, out, 1.0)) is .Err(e) { editor.notify(mut s.editors[ix].state, e.message(), .Bad); return .None }
     c.exports.push((out.clone(), s.editors[ix].entry.clone()))
     .Some(out)
 }
@@ -184,7 +184,7 @@ pub fn save_editor(id: u64, dir: str, mut s: State, c: Core) needs { raster.Nati
         s.settings.next_path(dir, parts, s.settings.format.ext())?
     } catch { std.sys.IoError { .. } => { editor.notify(mut s.editors[ix].state, "The save folder cannot be used.", .Bad); return } }
     s.dirty = true
-    match try editor.export_to(s.editors[ix].state, out, s.settings.jpeg_quality.to_f64() / 100.0) {
+    match try editor.export_to(mut s.editors[ix].state, out, s.settings.jpeg_quality.to_f64() / 100.0) {
         .Ok(_) => { editor.mark_saved(mut s.editors[ix].state); s.editors[ix].warned = false; editor.notify(mut s.editors[ix].state, "Saved: ${out}", .Good) }
         .Err(e) => editor.notify(mut s.editors[ix].state, e.message(), .Bad)
     }
@@ -257,5 +257,13 @@ fn serve(r: editor.Request, ix: u64, id: u64, mut s: State, mut c: Core) needs {
         .Drag => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.begin_drag(p, 0), "", ix, mut s) }
         .Pin => if export_editor(ix, mut s, mut c) is .Some(p) { pin_picture(p, mut s) }
         .Upload => if export_editor(ix, mut s, mut c) is .Some(p) { upload_file(p, mut s, c) }
+        .PickBackground => {
+            c.bg_for = id
+            let start = if s.settings.background_path.is_empty() { "" } else { std.path.parent(s.settings.background_path) ?? "" }
+            if (try shell.choose_image(start, "Choose a background picture")) is .Err(e) {
+                c.bg_for = 0
+                editor.notify(mut s.editors[ix].state, e.text, .Bad)
+            }
+        }
     }
 }

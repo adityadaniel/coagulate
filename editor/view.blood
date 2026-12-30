@@ -93,8 +93,10 @@ priv fn rail(s: State, mut v: ui.View<Msg>) {
         for i in 0..TOOL_COUNT {
             let t = tool_info(i)
             if i is 1 | 7 | 8 | 12 | 14 { v.spacer("gap${i}", fixed(1.0), fixed(9.0)) }
-            icon_button(mut v, t.name, t.symbol, t.name, t.key, IconLook { active: live && s.tool == t.tool, enabled: live, side: .Right }, .Pick(t.tool))
+            icon_button(mut v, t.name, t.symbol, t.name, t.key, IconLook { active: live && s.tool == t.tool && !s.bg_open, enabled: live, side: .Right }, .Pick(t.tool))
         }
+        v.spacer("bggap", fixed(1.0), fixed(8.0))
+        icon_button(mut v, "Background", "photo.artframe", "Background", "G", IconLook { active: live && s.bg_open, enabled: live, side: .Right }, .BgOpen(!s.bg_open))
     }
 }
 
@@ -128,6 +130,7 @@ priv fn panel(s: State, mut v: ui.View<Msg>) {
     let st = v.style(ui.Style { bg: .Some(rgb(C_PANEL)) })
     v.col("panel", ui.Box { w: fixed(PANEL_W), h: .Fill, gap: 14.0, pad: ui.Insets { left: 16.0, right: 16.0, top: 16.0, bottom: 12.0 }, style: st }) { mut v =>
         if !s.ready() { return }
+        if s.bg_open { bg_body(s, mut v); return }
         let t = s.shown_tool()
         let look = s.shown_style()
         let info = info_of(t)
@@ -251,6 +254,7 @@ priv fn cmd_shift() -> ui.Mods { ui.Mods { cmd: true, shift: true } }
 priv fn keys(s: State, mut v: ui.View<Msg>, size: CanvasSize) {
     v.key(.Char { ch: 'w' }, cmd(), .Ask(.Close))
     if !s.ready() { return }
+    v.key(.Char { ch: 'g' }, ui.Mods {}, .BgOpen(!s.bg_open))
     v.key(.Escape, ui.Mods {}, .Escape)
     v.key(.Space, ui.Mods {}, .SpaceDown { canvas: v.scope_id().child("mid").child("stage").child("canvas") })
     v.key(.Char { ch: 'z' }, cmd(), .Undo)
@@ -290,5 +294,246 @@ priv fn keys(s: State, mut v: ui.View<Msg>, size: CanvasSize) {
     for i in 0..TOOL_COUNT {
         let t = tool_info(i)
         v.key(.Char { ch: t.key.byte(0).to_u32() + 32 }, ui.Mods {}, .Pick(t.tool))
+    }
+}
+
+
+priv const BG_COLORS: [u32; 16] = [
+    0xFFFFFF, 0xF2F2F2, 0xD9D9D9, 0xA6A6A6, 0x5C5C5C, 0x2A2A2A, 0x111111, 0x1E1B4B
+    0xE5484D, 0xF2784B, 0xF5B83D, 0x4FB06D, 0x2FA6A0, 0x3F8CE8, 0x7B61D9, 0xD65DB1
+]
+
+/// The panel of the Background tool: wallpapers, a blur, plain colors and the look of the card.
+priv fn bg_body(s: State, mut v: ui.View<Msg>) {
+    v.col("bghead", ui.Box { gap: 5.0 }) { mut v =>
+        v.text("t", "Background", v.style(text_style(14.0, ui.FACE_SEMIBOLD, C_TEXT)))
+        let hs = v.style(ui.Style { font: ui.Font { line_height: 16.0, ..font(12.0, ui.FACE_REGULAR) }, color: .Some(rgb(C_DIM)) })
+        v.text_box("h", "Put the picture on a wallpaper, a blur, or a plain color. Copies and saved files include it.", .Fill, .Hug, hs)
+    }
+    v.scroll("bgscroll", ui.Box { h: .Fill, gap: 12.0 }) { mut v =>
+        bg_wallpapers(s, mut v)
+        bg_blurred(s, mut v)
+        bg_colors(s, mut v)
+        bg_sliders(s, mut v)
+        bg_align(s, mut v)
+        bg_ratios(s, mut v)
+    }
+}
+
+priv fn bg_wallpapers(s: State, mut v: ui.View<Msg>) {
+    caption(mut v, "wcap", "Wallpapers")
+    v.col("wall", ui.Box { gap: 6.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row_at("wr", row, ui.Box { gap: 6.0 }) { mut v =>
+                for col in 0..4u64 { bg_gradient_tile(s, mut v, col, row * 4 + col) }
+            }
+        }
+        v.row("wlast", ui.Box { gap: 6.0 }) { mut v =>
+            bg_none_tile(s, mut v, 0)
+            bg_picture_tile(s, mut v, 1)
+        }
+    }
+    if !s.bg_picture_name.is_empty() { caption(mut v, "picname", "Picture: ${s.bg_picture_name}") }
+}
+
+priv fn bg_gradient_tile(s: State, mut v: ui.View<Msg>, col: u64, ix: u64) {
+    let on = s.bg.backdrop is .Gradient { index } && index == ix
+    let ring = v.style(ui.Style {
+        radius: 10.0, border_w: 2.0, border: .Some(if on { rgb(C_ACCENT_HI) } else { ui.Color.clear() })
+        hover_border: .Some(if on { rgb(C_ACCENT_HI) } else { rgba(C_TEXT, 0.35) }), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(3.0)
+    })
+    v.col_ix(col, ui.Box { w: fixed(44.0), h: fixed(44.0), style: ring }) { mut v =>
+        v.on_click(.BgGradient(ix))
+        v.describe(if on { ui.SELECTED } else { 0 }, "Wallpaper ${ix + 1}")
+        v.stack("clip", ui.Box { w: fixed(38.0), h: fixed(38.0), style: v.style(ui.Style { radius: 7.0, clip_children: true }) }) { mut v =>
+            v.canvas_static("art", ui.Size { w: 38.0, h: 38.0 }) { mut c =>
+                let g = raster.gradient(ix)
+                let a = ui.canvas.Pt.new(0.0, 0.0)
+                let b = ui.canvas.Pt.new(38.0, 0.0)
+                let d = ui.canvas.Pt.new(38.0, 38.0)
+                let e = ui.canvas.Pt.new(0.0, 38.0)
+                c.tri(a, b, d, rgb(g.tl), rgb(g.tr), rgb(g.br), 0)
+                c.tri(a, d, e, rgb(g.tl), rgb(g.br), rgb(g.bl), 0)
+            }
+        }
+    }
+}
+
+priv fn bg_tile_ring(mut v: ui.View<Msg>, on: bool) -> ui.StyleId {
+    v.style(ui.Style {
+        radius: 10.0, border_w: 2.0, border: .Some(if on { rgb(C_ACCENT_HI) } else { ui.Color.clear() })
+        hover_border: .Some(if on { rgb(C_ACCENT_HI) } else { rgba(C_TEXT, 0.35) }), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(3.0)
+    })
+}
+
+priv fn bg_none_tile(s: State, mut v: ui.View<Msg>, col: u64) {
+    let on = s.bg.backdrop is .None
+    let ring = bg_tile_ring(mut v, on)
+    v.col_ix(col, ui.Box { w: fixed(44.0), h: fixed(44.0), style: ring }) { mut v =>
+        v.on_click(.BgNone)
+        v.describe(if on { ui.SELECTED } else { 0 }, "No background")
+        let inner = v.style(ui.Style { radius: 7.0, bg: .Some(rgb(0x26262A)), hover_bg: .Some(rgb(0x303035)) })
+        v.row("in", ui.Box { w: fixed(38.0), h: fixed(38.0), align: .Center, justify: .Center, style: inner }) { mut v =>
+            v.system_symbol("glyph", "circle.slash", 17.0, 14.0, 1, .Color { color: rgba(C_TEXT, 0.7) })
+        }
+    }
+}
+
+priv fn bg_picture_tile(s: State, mut v: ui.View<Msg>, col: u64) {
+    let on = s.bg.backdrop is .Picture
+    let ring = bg_tile_ring(mut v, on)
+    v.col_ix(col, ui.Box { w: fixed(44.0), h: fixed(44.0), style: ring }) { mut v =>
+        v.on_click(.BgPicture)
+        v.describe(if on { ui.SELECTED } else { 0 }, "Choose a background picture")
+        let inner = v.style(ui.Style { radius: 7.0, bg: .Some(rgb(0x26262A)), hover_bg: .Some(rgb(0x303035)) })
+        v.row("in", ui.Box { w: fixed(38.0), h: fixed(38.0), align: .Center, justify: .Center, style: inner }) { mut v =>
+            v.system_symbol("glyph", if s.bg_picture.is_some() { "photo.fill" } else { "photo.badge.plus" }, 18.0, 14.0, 1, .Color { color: if on { rgb(C_ACCENT_HI) } else { rgba(C_TEXT, 0.78) } })
+        }
+    }
+}
+
+priv fn bg_blurred(s: State, mut v: ui.View<Msg>) {
+    caption(mut v, "bcap", "Blurred")
+    v.row("blurs", ui.Box { gap: 6.0 }) { mut v =>
+        for i in 0..3u64 { bg_blur_tile(s, mut v, i) }
+    }
+}
+
+priv fn bg_blur_tile(s: State, mut v: ui.View<Msg>, ix: u64) {
+    let on = s.bg.backdrop is .Blur { strength } && strength == ix
+    let ring = bg_tile_ring(mut v, on)
+    let a = s.bg_samples[0]
+    let b = s.bg_samples[1]
+    let c = s.bg_samples[2]
+    let d = s.bg_samples[3]
+    let avg = raster.mix_rgb(raster.mix_rgb(a, b, 0.5), raster.mix_rgb(c, d, 0.5), 0.5)
+    let k = 0.15 + ix.to_f64() * 0.3
+    let c0 = raster.mix_rgb(a, avg, k)
+    let c1 = raster.mix_rgb(b, avg, k)
+    let c2 = raster.mix_rgb(c, avg, k)
+    let c3 = raster.mix_rgb(d, avg, k)
+    v.stack("blur${ix}", ui.Box { w: fixed(44.0), h: fixed(44.0), style: ring }) { mut v =>
+        v.on_click(.BgBlur(ix))
+        v.describe(if on { ui.SELECTED } else { 0 }, "Blurred picture, ${if ix == 0 { "soft" } else if ix == 1 { "medium" } else { "strong" }}")
+        v.stack("clip", ui.Box { w: fixed(38.0), h: fixed(38.0), style: v.style(ui.Style { radius: 7.0, clip_children: true }) }) { mut v =>
+            v.canvas_static("art", ui.Size { w: 38.0, h: 38.0 }) { mut c =>
+                let p0 = ui.canvas.Pt.new(0.0, 0.0)
+                let p1 = ui.canvas.Pt.new(38.0, 0.0)
+                let p2 = ui.canvas.Pt.new(38.0, 38.0)
+                let p3 = ui.canvas.Pt.new(0.0, 38.0)
+                c.tri(p0, p1, p2, rgb(c0), rgb(c1), rgb(c3), 0)
+                c.tri(p0, p2, p3, rgb(c0), rgb(c3), rgb(c2), 0)
+            }
+        }
+    }
+}
+
+priv fn bg_colors(s: State, mut v: ui.View<Msg>) {
+    let now: Option<u32> = if s.bg.backdrop is .Color { rgb } { .Some(rgb) } else { .None }
+    caption(mut v, "ccap", "Plain color")
+    v.col("bgcolors", ui.Box { gap: 6.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row_at("r", row, ui.Box { gap: 4.0 }) { mut v =>
+                for col in 0..8u64 {
+                    let c = BG_COLORS[row * 8 + col]
+                    let on = now == Option.Some(c)
+                    let ring = v.style(ui.Style {
+                        radius: 6.0, border_w: 2.0, border: .Some(if on { rgb(C_ACCENT_HI) } else { ui.Color.clear() })
+                        hover_border: .Some(if on { rgb(C_ACCENT_HI) } else { rgba(C_TEXT, 0.35) }), bg: .Some(ui.Color.clear()), pad: ui.Insets.all(2.0)
+                    })
+                    v.col_ix(col, ui.Box { w: fixed(22.0), h: fixed(22.0), style: ring }) { mut v =>
+                        v.on_click(.BgColor(c))
+                        v.describe(if on { ui.SELECTED } else { 0 }, hex_text(c))
+                        let dot = v.style(ui.Style { radius: 4.0, bg: .Some(rgb(c)), border_w: 1.0, border: .Some(rgba(0xFFFFFF, 0.16)) })
+                        v.rect("dot", ui.Box { w: fixed(18.0), h: fixed(18.0), style: dot })
+                    }
+                }
+            }
+        }
+        v.row("bghex", ui.Box { gap: 8.0, align: .Center }) { mut v =>
+            let chip_c = now ?? 0x808080
+            let chip = v.style(ui.Style { radius: 6.0, bg: .Some(rgb(chip_c)), border_w: 1.0, border: .Some(rgba(0xFFFFFF, 0.16)) })
+            v.rect("chip", ui.Box { w: fixed(26.0), h: fixed(26.0), style: chip })
+            let bad = !s.bg_hex.value.is_empty() && parse_hex(s.bg_hex.value) is .None
+            let fs = v.style(ui.Style {
+                radius: 6.0, bg: .Some(rgb(0x111112)), border_w: 1.0, border: .Some(rgb(if bad { C_ACCENT_HI } else { 0x3A3A3F }))
+                pad: ui.Insets.xy(9.0, 5.0), font: font(12.5, ui.FACE_MONO), color: .Some(rgb(C_TEXT)), caret_ink: .Some(rgb(C_ACCENT_HI))
+            })
+            v.text_field("field", "Background color, hex", s.bg_hex, ui.FieldSpec { h: fixed(26.0), font: .Some(font(12.5, ui.FACE_MONO)), style: fs }) { move change => .BgHex(move change) }
+            v.on_key(.Enter, ui.Mods {}, .BgHexDone)
+            v.on_key(.Escape, ui.Mods {}, .BgHexDone)
+        }
+    }
+}
+
+priv fn bg_sliders(s: State, mut v: ui.View<Msg>) {
+    slider(mut v, "bgpad", "Padding", "${whole(s.bg_layout.pad_px)} px", s.bg.padding / 0.4, 1.0 / 40.0) { r => .BgPadding(r * 0.4) }
+    slider(mut v, "bginset", "Inset", "${whole(s.bg_layout.inset_px)} px", s.bg.inset / 0.15, 1.0 / 30.0) { r => .BgInset(r * 0.15) }
+    switch_row(mut v, "bgbal", "Auto-balance", s.bg.balance, .BgBalance(!s.bg.balance))
+    caption(mut v, "balhint", "Trims clear edges, so the picture sits even.")
+    slider(mut v, "bgshadow", "Shadow", "${whole(s.bg.shadow * 100.0)}", s.bg.shadow, 1.0 / 20.0) { r => .BgShadow(r) }
+    slider(mut v, "bgcorners", "Corners", "${whole(s.bg_layout.radius)} px", s.bg.corners, 1.0 / 20.0) { r => .BgCorners(r) }
+}
+
+priv fn bg_align(s: State, mut v: ui.View<Msg>) {
+    caption(mut v, "acap", "Alignment")
+    v.col("align", ui.Box { gap: 4.0 }) { mut v =>
+        for row in 0..3u64 {
+            v.row_at("r", row, ui.Box { gap: 4.0 }) { mut v =>
+                for col in 0..3u64 { bg_align_button(s, mut v, col, row * 3 + col) }
+            }
+        }
+    }
+}
+
+priv fn bg_align_button(s: State, mut v: ui.View<Msg>, col: u64, ix: u64) {
+    let on = s.bg.align == raster.align(ix)
+    let st = v.style(ui.Style {
+        radius: 6.0, border_w: 1.0, border: .Some(if on { rgb(C_ACCENT_HI) } else { rgb(C_LINE) })
+        bg: .Some(if on { rgba(C_ACCENT, 0.28) } else { ui.Color.clear() })
+        hover_bg: .Some(if on { rgba(C_ACCENT, 0.36) } else { rgba(C_TEXT, 0.07) })
+    })
+    v.col_ix(col, ui.Box { w: fixed(26.0), h: fixed(26.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.BgAlign(ix))
+        v.describe(if on { ui.SELECTED } else { 0 }, raster.align_label(raster.align(ix)))
+        v.canvas_static("art", ui.Size { w: 16.0, h: 16.0 }) { mut c =>
+            let ax = ix % 3
+            let ay = ix / 3
+            let x: f32 = match ax { 0 => 1.0, 1 => 4.0, _ => 7.0 }
+            let y: f32 = match ay { 0 => 2.0, 1 => 5.0, _ => 8.0 }
+            let ink = rgb(if on { C_ACCENT_HI } else { C_DIM })
+            let a = ui.canvas.Pt.new(x, y)
+            let b = ui.canvas.Pt.new(x + 8.0, y)
+            let d = ui.canvas.Pt.new(x + 8.0, y + 6.0)
+            let e = ui.canvas.Pt.new(x, y + 6.0)
+            c.tri(a, b, d, ink, ink, ink, 0)
+            c.tri(a, d, e, ink, ink, ink, 0)
+        }
+    }
+}
+
+priv fn bg_ratios(s: State, mut v: ui.View<Msg>) {
+    caption(mut v, "rcap", "Ratio")
+    v.col("ratios", ui.Box { gap: 4.0 }) { mut v =>
+        for row in 0..2u64 {
+            v.row_at("r", row, ui.Box { gap: 4.0 }) { mut v =>
+                for col in 0..4u64 { bg_ratio_chip(s, mut v, col, row * 4 + col) }
+            }
+        }
+    }
+}
+
+priv fn bg_ratio_chip(s: State, mut v: ui.View<Msg>, col: u64, ix: u64) {
+    let r = raster.ratio(ix)
+    let on = s.bg.ratio == r
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(if on { rgb(C_ACCENT) } else { rgb(C_RAISED) })
+        hover_bg: .Some(if on { rgb(0xAD3238) } else { rgb(0x303034) })
+        pressed_bg: .Some(if on { rgb(0x8A2328) } else { rgb(0x222225) })
+    })
+    v.col_ix(col, ui.Box { w: fixed(46.0), h: fixed(24.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(.BgRatio(ix))
+        v.describe(if on { ui.SELECTED } else { 0 }, raster.ratio_label(r))
+        v.text("t", raster.ratio_label(r), v.style(text_style(11.0, ui.FACE_MEDIUM, if on { 0xFFFFFF } else { C_TEXT })))
     }
 }
