@@ -39,6 +39,31 @@ static CGColorRef rgba(CGFloat r, CGFloat g, CGFloat b, CGFloat a) {
     return (CGColorRef)CFAutorelease(CGColorCreateSRGB(r, g, b, a));
 }
 static CGColorRef accent(CGFloat a) { return rgba(0.93, 0.25, 0.33, a); }
+static CGColorRef pick(CGFloat a) { return rgba(0.16, 0.52, 1.0, a); }
+
+// A camera pointer for window pick mode, like the macOS screenshot tool.
+static NSCursor *camera_cursor(void) {
+    static NSCursor *cursor = nil;
+    if (cursor) return cursor;
+    NSImage *base = [NSImage imageWithSystemSymbolName:@"camera.fill" accessibilityDescription:@"Capture window"];
+    if (!base) return NSCursor.pointingHandCursor;
+    NSImageSymbolConfiguration *size = [NSImageSymbolConfiguration configurationWithPointSize:22 weight:NSFontWeightSemibold];
+    NSImageSymbolConfiguration *color = [NSImageSymbolConfiguration configurationWithHierarchicalColor:NSColor.whiteColor];
+    NSImage *symbol = [base imageWithSymbolConfiguration:[size configurationByApplyingConfiguration:color]] ?: base;
+    NSImage *image = [[NSImage alloc] initWithSize:NSMakeSize(32, 32)];
+    [image lockFocus];
+    NSShadow *shadow = [NSShadow new];
+    shadow.shadowBlurRadius = 2.5;
+    shadow.shadowOffset = NSMakeSize(0, -1);
+    shadow.shadowColor = [NSColor colorWithWhite:0 alpha:0.75];
+    [NSGraphicsContext saveGraphicsState];
+    [shadow set];
+    [symbol drawInRect:NSMakeRect(5, 5, 22, 22)];
+    [NSGraphicsContext restoreGraphicsState];
+    [image unlockFocus];
+    cursor = [[NSCursor alloc] initWithImage:image hotSpot:NSMakePoint(16, 16)];
+    return cursor;
+}
 
 @interface BSOverlayView : NSView
 @property(weak) BSOverlay *owner;
@@ -65,7 +90,7 @@ static CGColorRef accent(CGFloat a) { return rgba(0.93, 0.25, 0.33, a); }
     [_root addSublayer:image];
     _dim = [self shape:NULL stroke:NULL width:0];
     _dim.fillRule = kCAFillRuleEvenOdd;
-    _snap = [self shape:accent(0.16) stroke:accent(1) width:2];
+    _snap = [self shape:pick(0.16) stroke:pick(1) width:2];
     _crossDark = [self shape:NULL stroke:rgba(0, 0, 0, 0.35) width:3];
     _cross = [self shape:NULL stroke:rgba(1, 1, 1, 0.9) width:1];
     _border = [self shape:NULL stroke:accent(1) width:1.5];
@@ -119,7 +144,7 @@ static CGColorRef accent(CGFloat a) { return rgba(0.93, 0.25, 0.33, a); }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (BOOL)acceptsFirstMouse:(NSEvent *)e { return YES; }
 - (CGPoint)at:(NSEvent *)e { return [self convertPoint:e.locationInWindow fromView:nil]; }
-- (void)cursorUpdate:(NSEvent *)e { [(g_bs_opt.mode == BSModeWindow ? NSCursor.pointingHandCursor : NSCursor.crosshairCursor) set]; }
+- (void)cursorUpdate:(NSEvent *)e { [(_owner.picking ? camera_cursor() : NSCursor.crosshairCursor) set]; }
 - (void)mouseEntered:(NSEvent *)e {
     [self.window makeKeyWindow];
     [self cursorUpdate:e];
@@ -131,7 +156,10 @@ static CGColorRef accent(CGFloat a) { return rgba(0.93, 0.25, 0.33, a); }
 - (void)mouseDragged:(NSEvent *)e { [_owner drag:[self at:e] view:_index flags:e.modifierFlags]; }
 - (void)mouseUp:(NSEvent *)e { [_owner up:[self at:e] view:_index flags:e.modifierFlags]; }
 - (void)rightMouseUp:(NSEvent *)e { [_owner key:KEY_ESC down:YES flags:0]; }
-- (void)keyDown:(NSEvent *)e { [_owner key:e.keyCode down:YES flags:e.modifierFlags]; }
+- (void)keyDown:(NSEvent *)e {
+    if (e.isARepeat && e.keyCode == KEY_SPACE) return;
+    [_owner key:e.keyCode down:YES flags:e.modifierFlags];
+}
 - (void)keyUp:(NSEvent *)e { [_owner key:e.keyCode down:NO flags:e.modifierFlags]; }
 - (BOOL)performKeyEquivalent:(NSEvent *)e { return NO; }
 @end
@@ -142,7 +170,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     NSArray<BSShot *> *_shots;
     NSArray<BSWindowInfo *> *_windows;
     NSArray<BSPanel *> *_panels;
-    BOOL _headless, _space, _done;
+    BOOL _headless, _space, _done, _pick;
     BSPhase _phase;
     NSUInteger _view;        // the display that has the pointer or the selection
     CGPoint _anchor, _last, _mouse;
@@ -157,6 +185,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     self = [super init];
     _shots = shots;
     _headless = headless;
+    _pick = g_bs_opt.mode == BSModeWindow;
     _hot = -1;
     _mouse = CGPointMake(-1, -1);
     // Keep application windows, floating panels and open menus. The Dock and the menu bar do not snap.
@@ -191,7 +220,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
                 _mouse = CGPointMake(m.x - shots[i].frame.origin.x, m.y - shots[i].frame.origin.y);
             }
         [_panels[_view] makeKeyAndOrderFront:nil];
-        [NSCursor.crosshairCursor set];
+        [self updateCursor];
         __weak BSOverlay *me = self;
         // The frozen pictures are wrong after a display change.
         _observer = [NSNotificationCenter.defaultCenter addObserverForName:NSApplicationDidChangeScreenParametersNotification
@@ -221,7 +250,21 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     bs_capture_cancelled();
 }
 
-- (BOOL)snaps { return g_bs_opt.mode == BSModeWindow || (g_bs_opt.snap && g_bs_opt.mode != BSModeLasso); }
+- (BOOL)picking { return _pick; }
+
+- (void)updateCursor {
+    if (_headless) return;
+    [(self.picking ? camera_cursor() : NSCursor.crosshairCursor) set];
+}
+
+// Area and Window mode do not dim the screen; the live picture stays as it is.
+- (BOOL)clearScreen { return g_bs_opt.mode == BSModeArea || g_bs_opt.mode == BSModeWindow; }
+
+- (BOOL)snaps {
+    if (g_bs_opt.mode == BSModeWindow) return _pick;
+    if (g_bs_opt.mode == BSModeArea) return _pick && g_bs_opt.snap;
+    return g_bs_opt.snap && g_bs_opt.mode != BSModeLasso;
+}
 
 - (NSInteger)windowAt:(CGPoint)p {
     if (p.x < 0 || ![self snaps]) return -1;
@@ -299,7 +342,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     double dx = p.x - _last.x, dy = p.y - _last.y;
     int square = (flags & NSEventModifierFlagShift) != 0, center = (flags & NSEventModifierFlagOption) != 0;
     _mouse = CGPointMake(MIN(MAX(p.x, 0), b.width), MIN(MAX(p.y, 0), b.height));
-    if (_phase == BSPhaseDrag && g_bs_opt.mode != BSModeWindow) {
+    if (_phase == BSPhaseDrag && !_pick) {
         if (_space && _sel[2] > 0) {
             double x = _sel[0], y = _sel[1];
             bs_capture_geom_move(_sel, 4, dx, dy, b.width, b.height);
@@ -341,7 +384,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     }
     if (_phase != BSPhaseDrag) return;
     _phase = BSPhaseIdle;
-    if (g_bs_opt.mode == BSModeWindow) {
+    if (_pick) {
         NSInteger hit = i == _view ? [self windowAt:p] : -1;
         if (hit >= 0 && hit == _hot) { [self takeWindow:hit]; return; }
     } else if (_sel[2] >= kMinSize && _sel[3] >= kMinSize) {
@@ -357,7 +400,18 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
 
 - (void)key:(unsigned short)code down:(BOOL)down flags:(NSUInteger)flags {
     if (_done) return;
-    if (code == KEY_SPACE) { _space = down; return; }
+    if (code == KEY_SPACE) {
+        if (!down) { _space = NO; return; }
+        if (_phase == BSPhaseIdle && g_bs_opt.mode == BSModeArea && g_bs_opt.snap) {
+            _pick = !_pick;
+            _hot = _pick ? [self windowAt:_mouse] : -1;
+            [self updateCursor];
+            [self draw];
+            return;
+        }
+        _space = YES;
+        return;
+    }
     if (!down) return;
     if (code == KEY_ESC) { [self cancel]; return; }
     if (code == KEY_RETURN || code == KEY_ENTER) {
@@ -385,6 +439,9 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     if (_phase != BSPhaseIdle) return nil;
     switch (g_bs_opt.mode) {
         case BSModeWindow: return @"Click a window    Esc: cancel";
+        case BSModeArea:
+            if (_pick) return @"Click a window    Space: back to area    Esc: cancel";
+            return g_bs_opt.snap ? @"Drag an area, or press Space for a window    Esc: cancel" : @"Drag an area    Esc: cancel";
         case BSModeLasso: return @"Draw around the part you want    Esc: cancel";
         case BSModeScroll: return @"Select the area that scrolls    Esc: cancel";
         case BSModeOcr: return @"Select the text to read    Esc: cancel";
@@ -422,6 +479,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     }
     v.dim.path = dim;
     v.dim.fillColor = rgba(0, 0, 0, has_sel || lasso ? 0.45 : 0.28);
+    v.dim.hidden = [self clearScreen];
     v.border.path = edge;
     CGPathRelease(dim);
     CGPathRelease(edge);
@@ -440,7 +498,7 @@ typedef NS_ENUM(int, BSPhase) { BSPhaseIdle, BSPhaseDrag, BSPhaseLasso, BSPhaseA
     v.handles.path = dots;
     CGPathRelease(dots);
 
-    BOOL pointer = active && _mouse.x >= 0 && g_bs_opt.mode != BSModeWindow && (_phase == BSPhaseIdle || _phase == BSPhaseDrag || lasso);
+    BOOL pointer = active && _mouse.x >= 0 && !_pick && (_phase == BSPhaseIdle || _phase == BSPhaseDrag || lasso);
     CGMutablePathRef cross = CGPathCreateMutable();
     if (pointer && g_bs_opt.crosshair && !lasso) {
         CGFloat gap = 10, x = _mouse.x, y = _mouse.y;

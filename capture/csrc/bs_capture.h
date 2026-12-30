@@ -86,6 +86,7 @@ BOOL bs_capture_write_png(CGImageRef image, double scale, NSString *path, NSErro
 - (void)up:(CGPoint)p view:(NSUInteger)i flags:(NSUInteger)flags;
 - (void)hover:(CGPoint)p view:(NSUInteger)i;
 - (void)key:(unsigned short)code down:(BOOL)down flags:(NSUInteger)flags;
+- (BOOL)picking;
 - (CGImageRef)renderView:(NSUInteger)i CF_RETURNS_RETAINED; // a picture of the overlay, for tests
 @end
 extern BSOverlay *g_bs_overlay;
