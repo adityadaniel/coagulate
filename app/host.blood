@@ -42,6 +42,38 @@ pub fn temp_path(c: Core, ext: str) -> str needs { std.sys.Fs, std.sys.Clock } f
     shell.unique_path(c.history.captures_dir(), stem, ext)?
 }
 
+/// Reads the state of the macOS screenshot shortcuts.
+pub fn refresh_system_keys(mut s: State, c: Core) needs { shell.Mac } {
+    s.system_keys = shell.system_keys()
+    s.system_keys_backup = shell.system_keys_backed_up(shell.system_keys_backup_path(c.dir))
+}
+
+/// Turns off the macOS screenshot shortcuts and gives their keys to Coagulate.
+fn replace_system_keys(mut s: State, mut c: Core) needs { Mac, Sharing } {
+    let backup = shell.system_keys_backup_path(c.dir)
+    refresh_system_keys(mut s, c)
+    if s.system_keys.any_on() {
+        match try shell.disable_system_keys(backup) {
+            .Ok(_) => refresh_system_keys(mut s, c)
+            .Err(e) => { say(mut s, e.text); return }
+        }
+    }
+    if s.system_keys.any_on() {
+        say(mut s, "Some macOS shortcuts are still on. Open System Settings and turn them off.")
+        return
+    }
+    s.settings.use_screenshot_keys()
+    s.dirty = true
+    apply_keys(mut s)
+    build_menu(s, c)
+    refresh_system_keys(mut s, c)
+    if s.key_problems.len() == 0 {
+        say(mut s, "Coagulate now uses ⌘⇧3, ⌘⇧4 and ⌘⇧5.")
+    } else {
+        say(mut s, s.key_problems[0].message())
+    }
+}
+
 /// Copies the matching history rows to the state.
 pub fn refresh_rows(mut s: State, c: Core) {
     s.rows = c.history.search(s.query, filter_of(s.filter), 200)
@@ -138,7 +170,19 @@ pub fn run_command(command: str, mut s: State, mut c: Core) needs { Mac, Sharing
         }
         "open.launcher" => { s.launcher = true; shell.activate() }
         "open.history" => { refresh_rows(mut s, c); s.history = true; shell.activate() }
-        "open.settings" => { s.settings_open = true; shell.activate() }
+        "open.settings" => { refresh_system_keys(mut s, c); s.settings_open = true; shell.activate() }
+        "open.onboarding" => { refresh_system_keys(mut s, c); s.onboarding = true; shell.activate() }
+        "onboarding.done" => { s.onboarding = false; s.launcher = true; s.dirty = true }
+        "keys.replace" => replace_system_keys(mut s, mut c)
+        "keys.open_settings" => if (try shell.open_url("x-apple.systempreferences:com.apple.Keyboard-Settings.extension?Shortcuts")) is .Err(e) { say(mut s, e.text) }
+        "keys.refresh" => refresh_system_keys(mut s, c)
+        "keys.restore" => {
+            let backup = shell.system_keys_backup_path(c.dir)
+            match try shell.restore_system_keys(backup) {
+                .Ok(_) => { refresh_system_keys(mut s, c); say(mut s, "The macOS screenshot shortcuts are on again.") }
+                .Err(e) => say(mut s, e.text)
+            }
+        }
         "background.pick" => {
             let start = if s.settings.background_path.is_empty() { "" } else { std.path.parent(s.settings.background_path) ?? "" }
             if (try shell.choose_image(start, "Choose a background picture")) is .Err(e) { say(mut s, e.text) }

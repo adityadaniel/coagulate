@@ -46,7 +46,7 @@ pub fn ImageFormat.ext(f: ImageFormat) -> str { match f { .Png => "png", .Jpg =>
     pub version: u64 = 1
     pub hotkeys: Vec<Binding> = default_bindings()
     /// `~` is the home folder. Use `save_dir` to get the full path.
-    pub save_folder: str = "~/Pictures/Coagulate"
+    pub save_folder: str = "~/Documents/coagulate"
     pub naming: str = "Coagulate {date} {time}"
     /// The next value of `{n}`.
     pub next_number: u64 = 1
@@ -117,6 +117,18 @@ pub fn Settings.shortcut_of(s: Settings, command: str) -> str {
 pub fn Settings.set_shortcut(mut s: Settings, command: str, shortcut: str) {
     for b in mut s.hotkeys { if b.command == command { b.shortcut = shortcut.clone(); return } }
     s.hotkeys.push(Binding { command: command.clone(), shortcut: shortcut.clone() })
+}
+
+/// Sets the shortcuts to the macOS screenshot keys: ⌘⇧3 full screen, ⌘⇧4 area and ⌘⇧5 launcher.
+/// A different command that has one of these keys loses it.
+pub fn Settings.use_screenshot_keys(mut s: Settings) {
+    for b in screenshot_bindings() {
+        let want = shortcut_symbols(b.shortcut)
+        for other in mut s.hotkeys {
+            if other.command != b.command && shortcut_symbols(other.shortcut) == want { other.shortcut = "" }
+        }
+        s.set_shortcut(b.command, b.shortcut)
+    }
 }
 
 /// The full path of the save folder.

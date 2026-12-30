@@ -1,0 +1,45 @@
+namespace shell
+
+/// Which macOS screenshot shortcuts are on. A shortcut that was never changed is on.
+@derive(Copy, Eq, Show) pub struct SystemKeys {
+    /// ⌘⇧3: save the screen as a file.
+    pub fullscreen: bool = true
+    /// ⌃⇧⌘3: copy the screen to the clipboard.
+    pub copy_fullscreen: bool = true
+    /// ⌘⇧4: save the selected area as a file.
+    pub area: bool = true
+    /// ⌃⇧⌘4: copy the selected area to the clipboard.
+    pub copy_area: bool = true
+    /// ⌘⇧5: screenshot and recording options.
+    pub options: bool = true
+}
+
+pub fn SystemKeys.any_on(k: SystemKeys) -> bool {
+    k.fullscreen || k.copy_fullscreen || k.area || k.copy_area || k.options
+}
+
+pub fn SystemKeys.all_off(k: SystemKeys) -> bool { !k.any_on() }
+
+/// Where `disable_system_keys` keeps the old values, so that they can be put back.
+pub fn system_keys_backup_path(dir: str) -> str { std.path.join(dir, "symbolichotkeys-backup.plist") }
+
+/// Reads the macOS screenshot shortcuts from the system preferences.
+pub fn system_keys() -> SystemKeys needs { Mac } {
+    let mask = Mac.system_keys()
+    SystemKeys {
+        fullscreen: mask & 1 != 0
+        copy_fullscreen: mask & 2 != 0
+        area: mask & 4 != 0
+        copy_area: mask & 8 != 0
+        options: mask & 16 != 0
+    }
+}
+
+/// Turns off the macOS screenshot shortcuts. The first call saves the old values in `backup`.
+pub fn disable_system_keys(backup: str) needs { Mac } fails { ShellError } { done(Mac.system_keys_disable(backup))? }
+
+/// Puts the macOS screenshot shortcuts back as they were before `disable_system_keys`.
+pub fn restore_system_keys(backup: str) needs { Mac } fails { ShellError } { done(Mac.system_keys_restore(backup))? }
+
+/// True when `restore_system_keys` has a saved copy to use.
+pub fn system_keys_backed_up(backup: str) -> bool needs { Mac } { Mac.system_keys_backed_up(backup) == 1 }

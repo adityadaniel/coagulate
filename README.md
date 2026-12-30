@@ -66,6 +66,11 @@ SIGN_ID=- sh packaging/bundle.sh   # ad hoc: macOS asks for permission again aft
 
 All shortcuts use Control + Shift. You can change them in Settings.
 
+On the first start, Coagulate shows a setup window that can turn off the macOS screenshot shortcuts
+(⌘⇧3, ⌘⇧4 and ⌘⇧5) and use them for Coagulate instead: full screen, area, and the launcher. Open it
+again from the menu bar (Set Up Shortcuts…) or from Settings, Shortcuts. The setup keeps a copy of
+the old values, so you can turn the macOS shortcuts back on.
+
 | Key | Action | Key | Action |
 |---|---|---|---|
 | 1 | Full screen | 6 | Scrolling page |
@@ -87,7 +92,7 @@ Secrets go to the macOS Keychain, not to the settings file.
 ## Your files
 
 - Captures, history and settings: `~/Library/Application Support/Coagulate`
-- Saved pictures: `~/Pictures/Coagulate`, or the folder that you select
+- Saved pictures: `~/Documents/coagulate`, or the folder that you select
 
 ## Development
 

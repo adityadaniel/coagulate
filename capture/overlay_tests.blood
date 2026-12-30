@@ -72,9 +72,24 @@ test "a click takes the front window" {
         assert d.mode == "window"
         assert d.rect == Rect { x: 50.0, y: 40.0, w: 120.0, h: 90.0 }
         assert Kit.mismatch(p, 100, 80, 1, 0) == 0
-        let f = play(.Area, Options { path: p.clone() }, "hover 0 35 25;down 0 35 25 0 1;up 0 35 25")
+        std.sys.Fs.remove(p)?
+    }
+}
+
+test "space switches the area overlay to window pick and back" {
+    provide { Kit, native.Events, std.sys.Host } {
+        let p = scratch("window-pick.png")
+        // In area mode a click on a window does not take it. Space switches to window pick.
+        let e = play(.Area, Options { path: p.clone() }, "hover 0 60 50;down 0 60 50 0 1;up 0 60 50;key 49 1 0;key 49 0 0;hover 0 60 50;down 0 60 50 0 1;up 0 60 50")
+        let .Some(d) = parse_done(e.payload) else { assert false; return }
+        assert d.mode == "area"
+        assert d.rect == Rect { x: 50.0, y: 40.0, w: 120.0, h: 90.0 }
+        assert Kit.mismatch(p, 100, 80, 1, 0) == 0
+        // A second Space goes back to area selection.
+        let f = play(.Area, Options { path: p.clone() }, "hover 0 60 50;key 49 1 0;key 49 0 0;key 49 1 0;key 49 0 0;down 0 100 100 0 1;drag 0 150 140 0;up 0 150 140")
         let .Some(g) = parse_done(f.payload) else { assert false; return }
-        assert g.rect == Rect { x: 30.0, y: 20.0, w: 300.0, h: 200.0 }
+        assert g.mode == "area"
+        assert g.rect == Rect { x: 100.0, y: 100.0, w: 50.0, h: 40.0 }
         std.sys.Fs.remove(p)?
     }
 }

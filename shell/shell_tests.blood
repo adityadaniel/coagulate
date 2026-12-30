@@ -58,6 +58,33 @@ test "default bindings are good and keep away from the macOS screenshot keys" {
     }
 }
 
+test "the screenshot keys preset" {
+    let list = screenshot_bindings()
+    assert list.len() == 3
+    assert check_bindings(list).is_empty()
+    let s = Settings.defaults()
+    s.use_screenshot_keys()
+    assert s.shortcut_of("capture.fullscreen") == "cmd+shift+3"
+    assert s.shortcut_of("capture.area") == "cmd+shift+4"
+    assert s.shortcut_of("open.launcher") == "cmd+shift+5"
+    assert check_bindings(s.hotkeys).is_empty()
+    // The other commands keep their own keys.
+    assert s.shortcut_of("capture.window") == "ctrl+shift+3"
+}
+
+test "the screenshot keys move a key from another command" {
+    let s = Settings.defaults()
+    s.set_shortcut("capture.window", "cmd+shift+3")
+    s.use_screenshot_keys()
+    assert s.shortcut_of("capture.window").is_empty()
+    assert s.shortcut_of("capture.fullscreen") == "cmd+shift+3"
+    assert check_bindings(s.hotkeys).is_empty()
+}
+
+test "the screenshot key backup is in the support folder" {
+    assert system_keys_backup_path("/a/b") == "/a/b/symbolichotkeys-backup.plist"
+}
+
 test "duplicates are found in different spellings" {
     let list = [
         Binding { command: "a", shortcut: "cmd+shift+4" }
@@ -204,7 +231,7 @@ test "home folder" {
     provide { std.sys.Env.Test } {
         std.sys.Env.Test.set("HOME", "/Users/me")
         assert support_dir()? == "/Users/me/Library/Application Support/Coagulate"
-        assert Settings.defaults().save_dir()? == "/Users/me/Pictures/Coagulate"
+        assert Settings.defaults().save_dir()? == "/Users/me/Documents/coagulate"
         assert expand_home("/tmp/~x")? == "/tmp/~x"
     }
 }

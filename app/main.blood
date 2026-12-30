@@ -13,6 +13,7 @@ fn shell_windows(s: State, mut sh: ui.app.Shell<Win, Msg>) {
     }
     if s.history { sh.window(Win.History, "History", 860.0, 620.0); sh.on_close(Msg.Close { win: .History }) }
     if s.settings_open { sh.window(Win.Settings, "Settings", 620.0, 640.0); sh.on_close(Msg.Close { win: .Settings }) }
+    if s.onboarding { sh.window(Win.Onboarding, "Set up Coagulate", 620.0, 760.0); sh.on_close(Msg.Close { win: .Onboarding }) }
     for e in s.editors {
         let win = Win.Editor { id: e.id }
         sh.window_with(win, e.state.name, ui.app.WindowSpec {
@@ -29,6 +30,7 @@ fn draw(w: Win, s: State, mut v: ui.View<Msg>) {
         .Launcher => draw_launcher(s, mut v)
         .History => draw_history(s, mut v)
         .Settings => draw_settings(s, mut v)
+        .Onboarding => draw_onboarding(s, mut v)
         .Editor { id } => for e in s.editors {
             if e.id == id { v.scope("editor", { (move m: editor.Msg) -> Msg => Msg.Editor { id, msg: m } }) { mut child => editor.draw(e.state, mut child) } }
         }
@@ -67,12 +69,14 @@ fn sync_pictures(mut r: ui.app.Runner<Win, Msg>, mut s: State) needs { ui.Window
 
 fn start_app(mut s: State, mut c: Core) needs { Mac, Sharing } {
     let icon: Option<()> = try shell.install_menu(product_name(), [])
-    if icon.is_none() { s.launcher = true; s.notice = "The menu bar icon is not available." }
+    if icon.is_none() { s.notice = "The menu bar icon is not available." }
     let _ = try shell.set_dock_visible(s.settings.show_dock_icon)
     s.screen_ok = native.System.screen_access() == 1
-    if !s.screen_ok { s.launcher = true }
+    // The setup window comes first on a first start. The launcher comes after it.
+    if (icon.is_none() || !s.screen_ok) && !s.onboarding { s.launcher = true }
     s.settings.launch_at_login = shell.login_state() == .On
     apply_keys(mut s)
+    refresh_system_keys(mut s, c)
     build_menu(s, c)
     check_secret(mut s)
     sharing_changed(mut s, c)
@@ -104,8 +108,9 @@ pub fn main() -> u8 {
         let c = Core { dir: dir.clone(), history: move history }
         s.screen_ok = native.System.screen_access() == 1
         if loaded.broken_copy is .Some(p) { s.notice = "The settings file was damaged. A copy is in ${p}." }
-        // A first start opens the launcher, because a menu bar icon alone is easy to miss.
-        if c.history.len() == 0 { s.launcher = true }
+        // A first start opens the setup, and then the launcher, because a menu bar icon alone is easy to miss.
+        let have_settings = std.sys.Fs.exists(shell.settings_path(dir)) catch { std.sys.IoError { .. } => true }
+        if !have_settings { s.onboarding = true } else if c.history.len() == 0 { s.launcher = true }
         let r = ui.app.Runner.open<Win, Msg>()
         defer r.close()
         r.set_quit_policy(.Explicit)
