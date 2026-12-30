@@ -136,7 +136,7 @@ test "hit test finds the arrow head and the pen path" {
     let d = doc()
     let arrow = stroke(mut d, .Arrow, pt(10.0, 50.0), pt(110.0, 50.0))
     // The head is 16 long and 8 to each side.
-    assert d.hit_test(pt(96.0, 56.0), 0.0) == Option.Some(arrow)
+    assert d.hit_test(pt(100.0, 48.0), 0.0) == Option.Some(arrow)
     assert d.hit_test(pt(80.0, 56.0), 0.0).is_none()
     let pen = stroke(mut d, .Pen, pt(200.0, 100.0), pt(300.0, 200.0))
     assert d.hit_test(pt(250.0, 151.0), 0.0) == Option.Some(pen)
@@ -667,11 +667,20 @@ test "draw ops of outlined and solid shapes" {
     assert d.draw_ops_without(1).len() == 0
 }
 
-test "arrow outline is symmetric and ends at the tip" {
+test "arrow outline curves, tapers and ends at the tip" {
     let o = arrow_outline(pt(0.0, 0.0), pt(100.0, 0.0), 4.0)
-    assert o == [pt(0.0, -2.0), pt(84.0, -2.0), pt(84.0, -8.0), pt(100.0, 0.0), pt(84.0, 8.0), pt(84.0, 2.0), pt(0.0, 2.0)]
+    assert o.len() > 20
+    // The round tip stops just short of the end point.
+    assert points_bounds(o).right() > 98.0 && points_bounds(o).right() <= 100.0
+    // The shaft bows to the left of the travel direction, so the middle is above the line.
+    assert points_bounds(o).y < -1.0
+    // The tail is much thinner than the head.
+    let tail: Vec<Point> = []
+    for p in o { if p.x < 20.0 { tail.push(p) } }
+    assert points_bounds(tail).h < 6.0
     // A short arrow is only a head.
-    assert arrow_outline(pt(0.0, 0.0), pt(6.0, 0.0), 4.0)[1].x == 0.0
+    let short = arrow_outline(pt(0.0, 0.0), pt(6.0, 0.0), 4.0)
+    assert short.len() > 0 && points_bounds(short).w <= 8.0
 }
 
 test "resize to a rectangle" {
