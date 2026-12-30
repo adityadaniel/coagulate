@@ -45,6 +45,22 @@ pub enum Msg {
     /// The host can send this to show a message.
     Note { text: str, tone: Tone }
     NoteOff(u64)
+    /// The Background tool: open or close the panel, pick a backdrop, and change its look.
+    BgOpen(bool)
+    BgNone
+    BgGradient(u64)
+    BgPicture
+    BgBlur(u64)
+    BgColor(u32)
+    BgPadding(f64)
+    BgInset(f64)
+    BgShadow(f64)
+    BgCorners(f64)
+    BgBalance(bool)
+    BgAlign(u64)
+    BgRatio(u64)
+    BgHex(ui.FieldChange)
+    BgHexDone
 }
 
 /// A single-line field cannot hold a line break, so this mark shows one.
@@ -159,10 +175,11 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
             if s.tool is .Crop {
                 let done = s.has_crop()
                 leave_crop(mut s)
-                if done { let f = s.frame(); notify(mut s, "Cropped to ${whole(f.w)} × ${whole(f.h)} px", .Good) }
+                refresh_layout(mut s)
+                if done { let f = s.doc.export_rect(); notify(mut s, "Cropped to ${whole(f.w)} × ${whole(f.h)} px", .Good) }
             }
         }
-        .CropClear => { let _ = s.doc.set_crop(.None) }
+        .CropClear => { let _ = s.doc.set_crop(.None); refresh_layout(mut s) }
         .Escape => escape(mut s)
         .DragHint => notify(mut s, "Drag this button to another app", .Good)
         .DragOut { dx, dy } => {
@@ -176,6 +193,46 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Ask(what) => ask(mut s, what)
         .Note { text, tone } => notify(mut s, text, tone)
         .NoteOff(id) => { if s.note is .Some(n) { if n.id == id { s.note = .None } } }
+        .BgOpen(on) => {
+            if on {
+                if s.tool is .Crop { leave_crop(mut s) }
+                s.bg_open = true
+                s.tool = .Select
+                s.doc.clear_selection()
+                s.hover = .None
+                if s.bg.backdrop is .None { s.bg.backdrop = .Gradient { index: 0 } }
+                refresh_layout(mut s)
+                sync_bg_hex(mut s)
+            } else {
+                s.bg_open = false
+            }
+        }
+        .BgNone => set_backdrop(mut s, .None)
+        .BgGradient(index) => set_backdrop(mut s, .Gradient { index })
+        .BgPicture => s.requests.push(.PickBackground)
+        .BgBlur(strength) => set_backdrop(mut s, .Blur { strength })
+        .BgColor(rgb) => set_backdrop(mut s, .Color { rgb })
+        .BgPadding(v) => { s.bg.padding = std.num.clamp(v, 0.0, 0.4); refresh_layout(mut s) }
+        .BgInset(v) => { s.bg.inset = std.num.clamp(v, 0.0, 0.15); refresh_layout(mut s) }
+        .BgShadow(v) => { s.bg.shadow = std.num.clamp(v, 0.0, 1.0); refresh_layout(mut s) }
+        .BgCorners(v) => { s.bg.corners = std.num.clamp(v, 0.0, 1.0); refresh_layout(mut s) }
+        .BgBalance(on) => { s.bg.balance = on; refresh_layout(mut s) }
+        .BgAlign(i) => { s.bg.align = raster.align(i); refresh_layout(mut s) }
+        .BgRatio(i) => { s.bg.ratio = raster.ratio(i); refresh_layout(mut s) }
+        .BgHex(change) => {
+            let _ = s.bg_hex.apply_change(change)
+            if parse_hex(s.bg_hex.value) is .Some(rgb) && s.bg_hex.value.trim().len() >= 6 {
+                s.bg.backdrop = .Color { rgb }
+                refresh_layout(mut s)
+            }
+        }
+        .BgHexDone => {
+            if parse_hex(s.bg_hex.value) is .Some(rgb) {
+                s.bg.backdrop = .Color { rgb }
+                refresh_layout(mut s)
+            }
+            sync_bg_hex(mut s)
+        }
     }
     s.follow_typing()
     // A different crop shows a different picture: show all of it.
@@ -189,6 +246,18 @@ pub fn update(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
     }
 }
 
+priv fn set_backdrop(mut s: State, bd: raster.Backdrop) {
+    s.bg.backdrop = bd
+    refresh_layout(mut s)
+    sync_bg_hex(mut s)
+}
+
+priv fn sync_bg_hex(mut s: State) {
+    if s.bg.backdrop is .Color { rgb } {
+        if parse_hex(s.bg_hex.value) != Option.Some(rgb) || s.bg_hex.value.len() != 7 { s.bg_hex.set(hex_text(rgb)) }
+    }
+}
+
 /// Ends a gesture and a text edit, so that the picture is complete.
 priv fn settle(mut s: State) {
     s.doc.cancel()
@@ -198,17 +267,20 @@ priv fn settle(mut s: State) {
 
 priv fn pick(mut s: State, tool: annotate.Tool) {
     settle(mut s)
+    s.bg_open = false
     if s.tool is .Crop && !(tool is .Crop) { leave_crop(mut s) }
     if tool is .Crop && !(s.tool is .Crop) { s.crop_before = s.doc.crop() }
     if !(tool is .Select) { s.doc.clear_selection() }
     s.hover = .None
     s.tool = tool
+    if s.tool is .Crop { mark_bg_stale(mut s) }
 }
 
 priv fn leave_crop(mut s: State) {
     s.doc.cancel()
     s.crop_before = .None
     s.tool = .Select
+    mark_bg_stale(mut s)
 }
 
 priv fn escape(mut s: State) {
@@ -218,8 +290,10 @@ priv fn escape(mut s: State) {
         let old = s.crop_before
         let _ = s.doc.set_crop(old)
         leave_crop(mut s)
+        refresh_layout(mut s)
         return
     }
+    if s.bg_open { s.bg_open = false; return }
     if s.selected_count() > 0 { s.doc.clear_selection() } else { s.tool = .Select }
 }
 
@@ -228,6 +302,7 @@ priv fn press(mut s: State, at: Spot, clicks: u32, mods: annotate.Mods, size: Ca
     s.canvas = size
     s.hover = .None
     if s.space { s.grab = .Some(at); return }
+    if s.bg_open { return }
     let p = s.pixel_at(at, size)
     let reach = REACH / s.viewport(size).k
     if s.tool is .Select && clicks == 2 {
@@ -243,7 +318,8 @@ priv fn press(mut s: State, at: Spot, clicks: u32, mods: annotate.Mods, size: Ca
 
 /// Finds the controls in the picture around `p`, for the highlighter to snap to.
 priv fn find_controls(mut s: State, p: annotate.Point) {
-    let rects: Vec<annotate.Rect> = if s.preview is .Some(v) { raster.detect_rects(v.source(), p) } else { [] }
+    let rects: Vec<annotate.Rect> = if s.bg_visible() && s.bg_source is .Some(src) { raster.detect_rects(src, p) }
+        else if s.preview is .Some(v) { raster.detect_rects(v.source(), p) } else { [] }
     s.doc.set_detected(rects.view_of())
     s.hover = .Some(p)
 }

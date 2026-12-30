@@ -1,0 +1,291 @@
+namespace raster
+
+/// Corner colours of a wallpaper gradient, `0xRRGGBB`.
+@derive(Copy, Eq, Show)
+pub struct Gradient { pub tl: u32, pub tr: u32, pub bl: u32, pub br: u32 }
+
+pub const GRADIENT_COUNT: u64 = 8
+
+/// One of the built-in wallpaper gradients.
+pub fn gradient(i: u64) -> Gradient {
+    match i % GRADIENT_COUNT {
+        0 => Gradient { tl: 0x6C5CE7, tr: 0xE0567A, bl: 0x3D6FD8, br: 0xF2A65A }
+        1 => Gradient { tl: 0x1F9E8F, tr: 0x8BD3A8, bl: 0x1C7FA8, br: 0xD9F0B8 }
+        2 => Gradient { tl: 0xF28A3C, tr: 0xE85D75, bl: 0x8C3F9E, br: 0xF6C26B }
+        3 => Gradient { tl: 0x0F4E8C, tr: 0x2FA6C9, bl: 0x123B6B, br: 0x67D5C1 }
+        4 => Gradient { tl: 0x7A1F2B, tr: 0xD8433A, bl: 0x2A1620, br: 0xF09A4A }
+        5 => Gradient { tl: 0x2B3140, tr: 0x5C6B84, bl: 0x1B1F29, br: 0x8A98AE }
+        6 => Gradient { tl: 0xF6C2D4, tr: 0xE67FA6, bl: 0xB86CC9, br: 0xFBE3C2 }
+        _ => Gradient { tl: 0x1E5B3E, tr: 0x4FA36A, bl: 0x123B2A, br: 0xA8D98A }
+    }
+}
+
+/// The colour at `(u, v)` in a gradient, each from 0 to 1.
+pub fn Gradient.sample(g: Gradient, u: f64, v: f64) -> u32 {
+    mix_rgb(mix_rgb(g.tl, g.tr, u), mix_rgb(g.bl, g.br, u), v)
+}
+
+/// Mixes two colours in sRGB. `t` from 0 gives `a`, 1 gives `b`.
+pub fn mix_rgb(a: u32, b: u32, t: f64) -> u32 {
+    let k = std.num.clamp(t, 0.0, 1.0)
+    let r = mix_byte((a >> 16) & 255, (b >> 16) & 255, k)
+    let g = mix_byte((a >> 8) & 255, (b >> 8) & 255, k)
+    let bl = mix_byte(a & 255, b & 255, k)
+    (r << 16) | (g << 8) | bl
+}
+
+priv fn mix_byte(a: u32, b: u32, t: f64) -> u32 {
+    std.f64.round(a.to_f64() + (b.to_f64() - a.to_f64()) * t).to_u32()
+}
+
+/// A small picture of a gradient.
+pub fn gradient_image(g: Gradient, w: u64, h: u64) -> Image {
+    let img = Image.filled(w, h, 0, 255u8)
+    let d = img.rgba.view_of_mut()
+    for y in 0..h {
+        let v = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0..w {
+            let u = (x.to_f64() + 0.5) / w.to_f64()
+            let c = g.sample(u, v)
+            let i = (y * w + x) * 4
+            d[i] = ((c >> 16) & 255).to_u8()
+            d[i + 1] = ((c >> 8) & 255).to_u8()
+            d[i + 2] = (c & 255).to_u8()
+        }
+    }
+    img
+}
+
+/// What goes behind the picture.
+@derive(Copy, Eq, Show)
+pub enum Backdrop {
+    None
+    /// One of the built-in gradients.
+    Gradient { index: u64 }
+    /// A picture that the user picked.
+    Picture
+    /// A blurred copy of the picture. `strength` is 0 (soft), 1 or 2 (strong).
+    Blur { strength: u64 }
+    /// One plain colour, `0xRRGGBB`.
+    Color { rgb: u32 }
+}
+
+/// The shape of the output picture.
+@derive(Copy, Eq, Show)
+pub enum Ratio { Auto, Square, FourThree, ThreeFour, SixteenNine, NineSixteen, ThreeTwo, TwoThree }
+
+pub const RATIO_COUNT: u64 = 8
+
+pub fn ratio(i: u64) -> Ratio {
+    match i % RATIO_COUNT {
+        0 => .Auto
+        1 => .Square
+        2 => .FourThree
+        3 => .ThreeFour
+        4 => .SixteenNine
+        5 => .NineSixteen
+        6 => .ThreeTwo
+        _ => .TwoThree
+    }
+}
+
+pub fn ratio_label(r: Ratio) -> str {
+    match r {
+        .Auto => "Auto"
+        .Square => "1:1"
+        .FourThree => "4:3"
+        .ThreeFour => "3:4"
+        .SixteenNine => "16:9"
+        .NineSixteen => "9:16"
+        .ThreeTwo => "3:2"
+        .TwoThree => "2:3"
+    }
+}
+
+/// Width over height, or 0 over 0 for `Auto`.
+pub fn ratio_size(r: Ratio) -> (f64, f64) {
+    match r {
+        .Auto => (0.0, 0.0)
+        .Square => (1.0, 1.0)
+        .FourThree => (4.0, 3.0)
+        .ThreeFour => (3.0, 4.0)
+        .SixteenNine => (16.0, 9.0)
+        .NineSixteen => (9.0, 16.0)
+        .ThreeTwo => (3.0, 2.0)
+        .TwoThree => (2.0, 3.0)
+    }
+}
+
+/// Where the picture sits when the ratio leaves space around it.
+@derive(Copy, Eq, Show)
+pub enum Align { TopLeft, Top, TopRight, Left, Center, Right, BottomLeft, Bottom, BottomRight }
+
+pub const ALIGN_COUNT: u64 = 9
+
+pub fn align(i: u64) -> Align {
+    match i % ALIGN_COUNT {
+        0 => .TopLeft
+        1 => .Top
+        2 => .TopRight
+        3 => .Left
+        4 => .Center
+        5 => .Right
+        6 => .BottomLeft
+        7 => .Bottom
+        _ => .BottomRight
+    }
+}
+
+pub fn align_label(a: Align) -> str {
+    match a {
+        .TopLeft => "Top left"
+        .Top => "Top"
+        .TopRight => "Top right"
+        .Left => "Left"
+        .Center => "Center"
+        .Right => "Right"
+        .BottomLeft => "Bottom left"
+        .Bottom => "Bottom"
+        .BottomRight => "Bottom right"
+    }
+}
+
+/// `(x, y)` from 0 to 1: the part of the free space before the picture on each axis.
+pub fn align_at(a: Align) -> (f64, f64) {
+    match a {
+        .TopLeft => (0.0, 0.0)
+        .Top => (0.5, 0.0)
+        .TopRight => (1.0, 0.0)
+        .Left => (0.0, 0.5)
+        .Center => (0.5, 0.5)
+        .Right => (1.0, 0.5)
+        .BottomLeft => (0.0, 1.0)
+        .Bottom => (0.5, 1.0)
+        .BottomRight => (1.0, 1.0)
+    }
+}
+
+/// The settings of the Background tool.
+@derive(Copy, Eq, Show)
+pub struct Background {
+    pub backdrop: Backdrop = .None
+    /// Space around the picture, as a part of its shorter side.
+    pub padding: f64 = 0.08
+    /// Space between the picture and the shadow card, as a part of its shorter side.
+    pub inset: f64 = 0.0
+    /// Shadow strength, 0 (none) to 1.
+    pub shadow: f64 = 0.35
+    /// Corner radius, 0 (square) to 1.
+    pub corners: f64 = 0.25
+    pub align: Align = .Center
+    pub ratio: Ratio = .Auto
+    /// Use the visible part of the picture, not the clear edges.
+    pub balance: bool = false
+}
+
+/// A box in the source picture, in pixels.
+@derive(Copy, Eq, Show)
+pub struct Content { pub x: u64 = 0, pub y: u64 = 0, pub w: u64 = 0, pub h: u64 = 0 }
+
+/// Where every part of the composed picture goes, in output pixels from the top-left corner.
+@derive(Eq, Show)
+pub struct Layout {
+    pub w: u64 = 0
+    pub h: u64 = 0
+    /// The rounded card that holds the picture and the shadow.
+    pub card_x: f64 = 0.0
+    pub card_y: f64 = 0.0
+    pub card_w: f64 = 0.0
+    pub card_h: f64 = 0.0
+    /// The top-left corner of the source picture in the output.
+    pub src_x: f64 = 0.0
+    pub src_y: f64 = 0.0
+    pub radius: f64 = 0.0
+    pub shadow_blur: f64 = 0.0
+    pub shadow_dy: f64 = 0.0
+    pub shadow_alpha: f64 = 0.0
+    pub pad_px: f64 = 0.0
+    pub inset_px: f64 = 0.0
+}
+
+/// The place of the picture and the size of the output.
+pub fn layout(sw: u64, sh: u64, bg: Background, content: Content) -> Layout {
+    let cw = std.num.max(content.w, 1).to_f64()
+    let ch = std.num.max(content.h, 1).to_f64()
+    let short = std.f64.min(cw, ch)
+    let pad = std.f64.round(std.num.clamp(bg.padding, 0.0, 0.5) * short)
+    let inset = std.f64.round(std.num.clamp(bg.inset, 0.0, 0.25) * short)
+    let card_w = cw + 2.0 * inset
+    let card_h = ch + 2.0 * inset
+    let base_w = card_w + 2.0 * pad
+    let base_h = card_h + 2.0 * pad
+    let (rw, rh) = ratio_size(bg.ratio)
+    let fixed = rw > 0.0 && rh > 0.0
+    let w = if fixed && base_w / base_h < rw / rh { std.f64.ceil(base_h * rw / rh) } else { base_w }
+    let h = if fixed && base_w / base_h >= rw / rh { std.f64.ceil(base_w * rh / rw) } else { base_h }
+    let (ax, ay) = align_at(bg.align)
+    let card_x = pad + (w - base_w) * ax
+    let card_y = pad + (h - base_h) * ay
+    let src_x = card_x + inset - content.x.to_f64()
+    let src_y = card_y + inset - content.y.to_f64()
+    let radius = std.f64.min(std.num.clamp(bg.corners, 0.0, 1.0) * short * 0.08, std.f64.min(card_w, card_h) / 2.0)
+    let strength = std.num.clamp(bg.shadow, 0.0, 1.0)
+    let blur = if strength <= 0.0 { 0.0 } else { 2.0 + strength * short * 0.06 }
+    let alpha = if strength <= 0.0 { 0.0 } else { 0.15 + strength * 0.4 }
+    Layout {
+        w: std.num.max(w, 1.0).to_u64(), h: std.num.max(h, 1.0).to_u64()
+        card_x, card_y, card_w, card_h, src_x, src_y, radius
+        shadow_blur: blur, shadow_dy: blur * 0.35, shadow_alpha: alpha
+        pad_px: pad, inset_px: inset
+    }
+}
+
+/// The box of the pixels that are not clear, for Auto-balance. Needs `Native`.
+pub fn content_bounds(img: Image) -> Content needs { Native } {
+    let out: [f64; 4] = [0.0, 0.0, img.w.to_f64(), img.h.to_f64()]
+    if Native.bounds(img.rgba, img.w.to_u32(), img.h.to_u32(), mut out) != 0 {
+        return Content { x: 0, y: 0, w: img.w, h: img.h }
+    }
+    if out[2] < 1.0 || out[3] < 1.0 { return Content { x: 0, y: 0, w: img.w, h: img.h } }
+    Content { x: out[0].to_u64(), y: out[1].to_u64(), w: out[2].to_u64(), h: out[3].to_u64() }
+}
+
+/// A picture on its background, and the layout that made it.
+pub struct Framed { pub image: Image, pub layout: Layout }
+
+/// Puts `source` on the background `bg` and returns the output picture and its layout.
+/// `picture` is the backdrop picture for `.Picture`; it is ignored for the other backdrops.
+pub fn compose(source: Image, bg: Background, picture: Option<Image>) -> Framed needs { Native } fails { Error } {
+    let content = if bg.balance { content_bounds(source) } else { Content { x: 0, y: 0, w: source.w, h: source.h } }
+    let lay = layout(source.w, source.h, bg, content)
+    if source.w < 1 || source.h < 1 || lay.w < 1 || lay.h < 1 || lay.w > 32768 || lay.h > 32768 || lay.w * lay.h > MAX_PIXELS {
+        fail .BadSize
+    }
+    if bg.backdrop is .None { return Framed { image: source.clone(), layout: lay } }
+    let strength: f64 = match bg.backdrop { .Blur { strength } => strength.to_f64() / 2.0, _ => 0.0 }
+    let nums: [f64; 12] = [
+        lay.card_x, lay.card_y, lay.card_w, lay.card_h, lay.src_x, lay.src_y, lay.radius
+        lay.shadow_blur, lay.shadow_dy, lay.shadow_alpha, strength, if lay.shadow_alpha > 0.0 { 1.0 } else { 0.0 }
+    ]
+    let out = Vec.zeroed_u8(lay.w * lay.h * 4)
+    let ow = lay.w.to_u32()
+    let oh = lay.h.to_u32()
+    let sw = source.w.to_u32()
+    let sh = source.h.to_u32()
+    let code = match bg.backdrop {
+        .Color { rgb } => Native.compose(mut out, ow, oh, source.rgba, sw, sh, [], 0, 0, 0, rgb.to_f64(), nums)
+        .Gradient { index } => {
+            let g = gradient_image(gradient(index), 64, 64)
+            Native.compose(mut out, ow, oh, source.rgba, sw, sh, g.rgba, 64, 64, 1, 0.0, nums)
+        }
+        .Picture => match picture {
+            .Some(p) => Native.compose(mut out, ow, oh, source.rgba, sw, sh, p.rgba, p.w.to_u32(), p.h.to_u32(), 2, 0.0, nums),
+            .None => Native.compose(mut out, ow, oh, source.rgba, sw, sh, [], 0, 0, 0, 0.0, nums),
+        }
+        .Blur { .. } => Native.compose(mut out, ow, oh, source.rgba, sw, sh, [], 0, 0, 3, 0.0, nums)
+        .None => 0
+    }
+    if code == 0 - 5 { fail .BadSize }
+    if code != 0 { fail .Draw }
+    Framed { image: Image { w: lay.w, h: lay.h, rgba: out, dpi: source.dpi }, layout: lay }
+}

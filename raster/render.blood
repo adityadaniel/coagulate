@@ -167,6 +167,9 @@ pub fn Preview.new(move source: Image) -> Preview {
 /// The picture under the operations.
 pub fn Preview.source(p: Preview) -> view Image { p.source }
 
+/// A copy of the picture under the operations.
+pub fn Preview.source_copy(p: Preview) -> Image { p.source.clone() }
+
 /// Paints the operations. After it, `p.image` is equal to `render(source, ops)`.
 pub fn Preview.draw(mut p: Preview, ops: [annotate.DrawOp]) needs { Native } fails { Error } {
     let row = p.source.w * 4
@@ -191,6 +194,53 @@ pub fn Preview.draw(mut p: Preview, ops: [annotate.DrawOp]) needs { Native } fai
         let a = rows.0 * row
         let b = rows.1 * row
         to_straight(mut p.image.rgba.slice_mut(a, b), p.source.rgba.view_of()[a..b])
+    }
+}
+
+/// Moves every operation by `(dx, dy)` pixels. The editor uses it to paint marks on a picture that
+/// sits inside a background.
+pub fn shifted_ops(ops: [annotate.DrawOp], dx: f64, dy: f64) -> Vec<annotate.DrawOp> {
+    let out: Vec<annotate.DrawOp> = []
+    for op in ops { out.push(shift_op(op, dx, dy)) }
+    out
+}
+
+priv fn shift_pt(p: annotate.Point, dx: f64, dy: f64) -> annotate.Point {
+    annotate.Point { x: p.x + dx, y: p.y + dy }
+}
+
+priv fn shift_rect(r: annotate.Rect, dx: f64, dy: f64) -> annotate.Rect {
+    annotate.Rect { x: r.x + dx, y: r.y + dy, w: r.w, h: r.h }
+}
+
+priv fn shift_pts(ps: [annotate.Point], dx: f64, dy: f64) -> Vec<annotate.Point> {
+    let out: Vec<annotate.Point> = []
+    for p in ps { out.push(shift_pt(p, dx, dy)) }
+    out
+}
+
+priv fn shift_op(op: annotate.DrawOp, dx: f64, dy: f64) -> annotate.DrawOp {
+    match op {
+        .StrokePath { points, width, color, opacity } => .StrokePath { points: shift_pts(points, dx, dy), width, color, opacity }
+        .FillPath { points, color, opacity } => .FillPath { points: shift_pts(points, dx, dy), color, opacity }
+        .Arrow { outline, color, opacity } => .Arrow { outline: shift_pts(outline, dx, dy), color, opacity }
+        .StrokeRect { rect, radius, width, color, opacity } => .StrokeRect { rect: shift_rect(rect, dx, dy), radius, width, color, opacity }
+        .FillRect { rect, radius, color, opacity } => .FillRect { rect: shift_rect(rect, dx, dy), radius, color, opacity }
+        .StrokeEllipse { rect, width, color, opacity } => .StrokeEllipse { rect: shift_rect(rect, dx, dy), width, color, opacity }
+        .FillEllipse { rect, color, opacity } => .FillEllipse { rect: shift_rect(rect, dx, dy), color, opacity }
+        .Text { rect, at, text, font_size, line_height, color, background, radius, opacity } => .Text {
+            rect: shift_rect(rect, dx, dy), at: shift_pt(at, dx, dy), text: text.clone(), font_size, line_height, color, background, radius, opacity
+        }
+        .Blur { rect, radius, opacity } => .Blur { rect: shift_rect(rect, dx, dy), radius, opacity }
+        .Pixelate { rect, block, opacity } => .Pixelate { rect: shift_rect(rect, dx, dy), block, opacity }
+        .Highlight { rect, color, opacity } => .Highlight { rect: shift_rect(rect, dx, dy), color, opacity }
+        .Magnifier { source, source_radius, lens, lens_radius, zoom, width, color, opacity } => .Magnifier {
+            source: shift_pt(source, dx, dy), source_radius, lens: shift_pt(lens, dx, dy), lens_radius, zoom, width, color, opacity
+        }
+        .Step { center, radius, text, font_size, color, text_color, opacity } => .Step {
+            center: shift_pt(center, dx, dy), radius, text: text.clone(), font_size, color, text_color, opacity
+        }
+        .Emoji { rect, text, opacity } => .Emoji { rect: shift_rect(rect, dx, dy), text: text.clone(), opacity }
     }
 }
 

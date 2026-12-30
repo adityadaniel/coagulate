@@ -5,7 +5,7 @@ Package {
     ffi: Ffi {
         symbols: ["bs_raster_*"]
         macos: Link {
-            c_sources: ["csrc/bs_raster_codec.m", "csrc/bs_raster_draw.m"]
+            c_sources: ["csrc/bs_raster_codec.m", "csrc/bs_raster_draw.m", "csrc/bs_raster_bg.m"]
             c_flags: ["-fobjc-arc", "-O2"]
             frameworks: ["Foundation", "CoreGraphics", "CoreText", "ImageIO", "Accelerate", "UniformTypeIdentifiers"]
         }

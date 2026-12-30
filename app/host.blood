@@ -19,6 +19,8 @@ pub struct Core {
     pub key_command: str = ""
     /// The editor that waits for a folder, or 0 when the settings wait for it.
     pub folder_for: u64 = 0
+    /// The editor that waits for a background picture, or 0 when the settings wait for it.
+    pub bg_for: u64 = 0
     /// Files that an editor exported, with the history id of the capture.
     pub exports: Vec<(str, str)> = []
     /// Pictures that only text recognition uses. They are deleted after it.
@@ -314,7 +316,18 @@ pub fn handle_event(e: native.Event, mut s: State, mut c: Core) needs { Mac, Sha
             .Err(err) => say(mut s, err.message())
         }
         "shortcut.cleared" => { s.settings.set_shortcut(c.key_command, ""); s.dirty = true; apply_keys(mut s); build_menu(s, c) }
-        "image.picked" => { s.settings.background_path = e.payload.clone(); s.dirty = true }
+        "image.cancel" => { c.bg_for = 0 }
+        "image.picked" => {
+            if c.bg_for != 0 {
+                let id = c.bg_for
+                c.bg_for = 0
+                let found = s.editors.find_index { w => w.id == id }
+                if found is .Some(ix) { editor.set_background_picture(mut s.editors[ix].state, e.payload) }
+            } else {
+                s.settings.background_path = e.payload.clone()
+                s.dirty = true
+            }
+        }
         _ => sharing_event(e, mut s, mut c)
     }
 }

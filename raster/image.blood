@@ -8,6 +8,8 @@ pub extern service Native {
     fn draw(mut premultiplied: [u8], w: u32, h: u32, nums: [f64], text: [u8]) -> i32 = "bs_raster_draw";
     fn measure(text: [u8], font_size: f64, bold: i32) -> f64 = "bs_raster_measure";
     fn frame(window_path: [u8], background_path: [u8], out_path: [u8], pad: f64, radius: f64, shadow: i32) -> i32 = "bs_raster_frame";
+    fn compose(mut out: [u8], ow: u32, oh: u32, src: [u8], sw: u32, sh: u32, pic: [u8], pw: u32, ph: u32, kind: i32, rgb: f64, nums: [f64]) -> i32 = "bs_raster_compose";
+    fn bounds(rgba: [u8], w: u32, h: u32, mut out: [f64]) -> i32 = "bs_raster_bounds";
 }
 
 /// A picture: RGBA8, straight alpha, sRGB, top-left origin, `w * 4` bytes in each row.
