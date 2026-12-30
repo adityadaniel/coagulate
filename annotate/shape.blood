@@ -153,12 +153,6 @@ priv fn curve_at(a: Point, c: Point, b: Point, t: f64) -> Point {
     }
 }
 
-/// The direction of the quadratic curve from `a` to `b` with control `c` at `t`.
-priv fn curve_dir(a: Point, c: Point, b: Point, t: f64) -> Point {
-    let u = 1.0 - t
-    Point { x: 2.0 * u * (c.x - a.x) + 2.0 * t * (b.x - c.x), y: 2.0 * u * (c.y - a.y) + 2.0 * t * (b.y - c.y) }
-}
-
 /// Adds a rounded corner around `corner`, from the side of `prev` to the side of `next`.
 priv fn add_round(mut out: Vec<Point>, prev: Point, corner: Point, next: Point, radius: f64, steps: u64) {
     let d1 = prev.dist(corner)
@@ -174,26 +168,24 @@ priv fn add_round(mut out: Vec<Point>, prev: Point, corner: Point, next: Point, 
     }
 }
 
-/// The outline of an arrow: a tapered shaft that curves a little, and a large head with round
-/// corners. The tail starts thin and the shaft is `width` thick at the head. The points go around
+/// The outline of an arrow: a straight shaft that starts thin at the tail and is `width` thick
+/// at the head, and a stealth head with a notched back and round corners. The points go around
 /// the shape once: up the left side, around the head, down the right side, around the tail.
 pub fn arrow_outline(a: Point, b: Point, width: f64) -> Vec<Point> {
     let len = a.dist(b)
     if len <= 0.0 { return [] }
     let ux = (b.x - a.x) / len
     let uy = (b.y - a.y) / len
-    let head = std.f64.min(std.f64.max(width * 2.85, 12.0), len)
-    let barb = head * 0.55
+    let head = std.f64.min(std.f64.max(width * 3.8, 12.0), len)
+    let barb = head * 0.42
+    let notch = head * 0.35
     let neck_half = std.f64.min(width / 2.0, barb)
-    let tail_half = neck_half * 0.35
-    let bow = len * 0.008
-    let mid = Point { x: (a.x + b.x) / 2.0, y: (a.y + b.y) / 2.0 }
+    let tail_half = neck_half * 0.25
     // (uy, -ux) points to the left of the direction of travel on a top-left origin screen.
-    // The control point puts the middle of the shaft `bow` to the left of the straight line.
-    let ctrl = Point { x: mid.x + uy * bow * 2.0, y: mid.y - ux * bow * 2.0 }
-    let neck_t = std.f64.clamp(1.0 - head / len, 0.0, 1.0)
-    // The head stays on the line from `a` to `b`; only the shaft curves.
     let neck = Point { x: b.x - ux * head, y: b.y - uy * head }
+    // The shaft stops where its edge meets the back edge of the head, so the outline closes.
+    let cross = notch * std.f64.max(1.0 - neck_half / barb, 0.0)
+    let end = Point { x: neck.x + ux * cross, y: neck.y + uy * cross }
     let barb_left = Point { x: neck.x + uy * barb, y: neck.y - ux * barb }
     let barb_right = Point { x: neck.x - uy * barb, y: neck.y + ux * barb }
     let count: u64 = 9
@@ -202,24 +194,21 @@ pub fn arrow_outline(a: Point, b: Point, width: f64) -> Vec<Point> {
     let i: u64 = 0
     while i <= count {
         let s = i.to_f64() / count.to_f64()
-        let p = curve_at(a, ctrl, b, s * neck_t)
-        let d = curve_dir(a, ctrl, b, s * neck_t)
-        let dl = std.f64.hypot(d.x, d.y)
-        let nx = if dl > 0.0 { d.y / dl } else { uy }
-        let ny = if dl > 0.0 { 0.0 - d.x / dl } else { 0.0 - ux }
+        let p = Point { x: a.x + (end.x - a.x) * s, y: a.y + (end.y - a.y) * s }
         // The shaft grows quickly near the tail and is `width` thick at the head.
         let half = tail_half + (neck_half - tail_half) * std.f64.sqrt(s)
-        left.push(Point { x: p.x + nx * half, y: p.y + ny * half })
-        right.push(Point { x: p.x - nx * half, y: p.y - ny * half })
+        left.push(Point { x: p.x + uy * half, y: p.y - ux * half })
+        right.push(Point { x: p.x - uy * half, y: p.y + ux * half })
         i = i + 1
     }
     let out: Vec<Point> = []
     let last = left.len() - 1
     let k: u64 = 0
-    while k < last { out.push(left[k]); k = k + 1 }
+    while k <= last { out.push(left[k]); k = k + 1 }
     add_round(mut out, left[last], barb_left, b, head * 0.08, 4)
-    add_round(mut out, barb_left, b, barb_right, head * 0.11, 5)
+    add_round(mut out, barb_left, b, barb_right, head * 0.10, 5)
     add_round(mut out, b, barb_right, right[last], head * 0.08, 4)
+    out.push(right[last])
     let j: i64 = last.to_i64() - 1
     while j >= 1 { out.push(right[j.to_u64()]); j = j - 1 }
     add_round(mut out, right[0], a, left[0], tail_half, 4)

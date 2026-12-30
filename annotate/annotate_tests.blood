@@ -667,17 +667,21 @@ test "draw ops of outlined and solid shapes" {
     assert d.draw_ops_without(1).len() == 0
 }
 
-test "arrow outline curves, tapers and ends at the tip" {
+test "arrow outline tapers, notches the head and ends at the tip" {
     let o = arrow_outline(pt(0.0, 0.0), pt(100.0, 0.0), 4.0)
     assert o.len() > 20
     // The round tip stops just short of the end point.
     assert points_bounds(o).right() > 98.0 && points_bounds(o).right() <= 100.0
-    // The shaft bows to the left of the travel direction, so the middle is above the line.
-    assert points_bounds(o).y < -1.0
-    // The tail is much thinner than the head.
+    // The shaft is straight, and the tail is much thinner than the head.
     let tail: Vec<Point> = []
     for p in o { if p.x < 20.0 { tail.push(p) } }
-    assert points_bounds(tail).h < 6.0
+    assert points_bounds(tail).h < 3.0
+    assert std.f64.abs(points_bounds(tail).center().y) < 0.01
+    // The back of the head has a notch: the center is open behind the back point,
+    // the shaft is solid, and the wing above the notch is solid.
+    assert polygon_contains(o, pt(86.0, 0.0))
+    assert !polygon_contains(o, pt(86.0, -3.5))
+    assert polygon_contains(o, pt(86.0, -5.0))
     // A short arrow is only a head.
     let short = arrow_outline(pt(0.0, 0.0), pt(6.0, 0.0), 4.0)
     assert short.len() > 0 && points_bounds(short).w <= 8.0
