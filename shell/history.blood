@@ -17,7 +17,6 @@ namespace shell
     /// Milliseconds, for a video or a GIF.
     pub duration_ms: u64 = 0
     pub ocr: str = ""
-    pub link: str = ""
     pub tags: Vec<str> = []
     /// A small PNG picture. It can be empty.
     pub thumb: str = ""
@@ -115,7 +114,6 @@ fn read_entry(c: std.json.Cursor) -> Entry fails { std.json.Bad } {
         h: pick(c, "h", d.h)
         duration_ms: pick(c, "duration_ms", d.duration_ms)
         ocr: pick(c, "ocr", d.ocr)
-        link: pick(c, "link", d.link)
         tags: pick(c, "tags", d.tags)
         thumb: pick(c, "thumb", d.thumb)
     }
@@ -165,10 +163,6 @@ pub fn History.update(mut h: History, move e: Entry) -> bool needs { std.sys.Fs 
 pub fn History.set_ocr(mut h: History, id: str, text: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(e) = h.get(id) else { return false }
     h.update(Entry { ocr: text.clone(), ..e })?
-}
-pub fn History.set_link(mut h: History, id: str, link: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
-    let .Some(e) = h.get(id) else { return false }
-    h.update(Entry { link: link.clone(), ..e })?
 }
 pub fn History.set_tags(mut h: History, id: str, move tags: Vec<str>) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
     let .Some(e) = h.get(id) else { return false }
@@ -255,5 +249,5 @@ pub fn History.search(h: History, query: str, filter: KindFilter = .All, limit: 
 fn search_text(e: Entry) -> str {
     let kind = match e.kind { .Image => "image", .Video => "video", .Gif => "gif" }
     let when = date_text(std.time.utc(std.time.Timestamp { ns: std.num.clamp(e.time_ms, 0, 9000000000000) * 1000000 }))
-    std.text.lower("${std.path.file_name(e.path) ?? ""}\n${e.app}\n${e.mode}\n${kind}\n${when}\n${e.w}x${e.h}\n${e.link}\n${std.text.join(e.tags, "\n")}\n${e.ocr}")
+    std.text.lower("${std.path.file_name(e.path) ?? ""}\n${e.app}\n${e.mode}\n${kind}\n${when}\n${e.w}x${e.h}\n${std.text.join(e.tags, "\n")}\n${e.ocr}")
 }

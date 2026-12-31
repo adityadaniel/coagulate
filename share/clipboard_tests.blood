@@ -7,7 +7,7 @@ test "an image goes to a pasteboard as PNG, TIFF and file" {
         let png = t.join("one two.png")?
         let jpg = t.join("b.jpg")?
         assert Kit.draw(png, 120, 80, "5,5,20,Hi") == 0 && Kit.draw(jpg, 60, 40, "5,5,20,Hi") == 0
-        let board = "bs-test-${random_id()?}"
+        let board = "bs-test-${std.time.wall_ns()}"
         copy_image(png, board)?
         assert board_state(board) == "120 80|120 80||one two.png"
         copy_image(jpg, board)?
@@ -31,21 +31,5 @@ test "a drag and the share sheet refuse a wrong start" {
         assert (try share_sheet(png, .KeyWindow { x: 0.0, y: 0.0, w: 10.0, h: 10.0 })).is_err()
         assert (try share_sheet(png, .StatusItem)).is_err()
         assert (try begin_drag(t.join("no.png")?, 0)).is_err()
-    }
-}
-
-test "keychain items" {
-    provide { std.sys.Host, Native } {
-        let service = "bs-test-${random_id()?}"
-        defer Native.secret_delete(service, "me")
-        assert secret_read(service, "me")?.is_none()
-        secret_store(service, "me", std.Redacted.new("first"))?
-        secret_store(service, "me", std.Redacted.new("sécond"))?
-        let .Some(v) = secret_read(service, "me")? else { assert false; return }
-        assert v.expose() == "sécond"
-        assert !"$v".contains("cond")
-        assert secret_delete(service, "me")?
-        assert !secret_delete(service, "me")?
-        assert secret_read(service, "me")?.is_none()
     }
 }

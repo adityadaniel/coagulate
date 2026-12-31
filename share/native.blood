@@ -22,24 +22,6 @@ pub extern service Native {
     fn pin_list(mut out: [u8]) -> i64 = "bs_share_pin_list";
     // Vision.
     fn recognize(path: [u8], kind: i32) -> i32 = "bs_share_recognize";
-    // Upload.
-    fn upload(path: [u8], method: [u8], url: [u8], headers: [u8], field: [u8], mime: [u8], link_kind: i32, link_arg: [u8], timeout_s: f64) -> i32 = "bs_share_upload";
-    fn upload_cancel(path: [u8]) -> i32 = "bs_share_upload_cancel";
-    fn file_sha256(path: [u8], mut out: [u8]) -> i64 = "bs_share_file_sha256";
-    fn file_size(path: [u8]) -> i64 = "bs_share_file_size";
-    fn random_id(mut out: [u8]) -> i64 = "bs_share_random_id";
-    fn amz_date(mut out: [u8]) -> i64 = "bs_share_amz_date";
-    // Local share server.
-    fn server_start(dir: [u8], port: i32, lan: i32) -> i32 = "bs_share_server_start";
-    fn server_stop() -> i32 = "bs_share_server_stop";
-    fn server_port() -> i32 = "bs_share_server_port";
-    fn server_base(mut out: [u8]) -> i64 = "bs_share_server_base";
-    fn server_publish(path: [u8], mime: [u8], base: [u8]) -> i32 = "bs_share_server_publish";
-    fn server_remove(dir: [u8], id: [u8]) -> i32 = "bs_share_server_remove";
-    // Keychain.
-    fn secret_store(service: [u8], account: [u8], value: [u8]) -> i32 = "bs_share_secret_store";
-    fn secret_read(service: [u8], account: [u8], mut out: [u8]) -> i64 = "bs_share_secret_read";
-    fn secret_delete(service: [u8], account: [u8]) -> i32 = "bs_share_secret_delete";
 }
 
 /// A failed operation. `message` never holds a token or a URL.

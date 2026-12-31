@@ -15,7 +15,6 @@ pub enum Request {
     /// Start a system drag of the exported picture now: the mouse button is down.
     Drag
     Pin
-    Upload
     /// Read the text in the picture. `source` is the opened file, without annotations.
     Ocr { source: str }
     /// Find sensitive text in `source`, then call `apply_sensitive`.
@@ -26,7 +25,7 @@ pub enum Request {
 }
 
 @derive(Copy, Eq, Show)
-pub enum Ask { Copy, Save, SaveAs, Share, Pin, Upload, Ocr, HideSensitive, Close }
+pub enum Ask { Copy, Save, SaveAs, Share, Pin, Ocr, HideSensitive, Close }
 
 @derive(Copy, Eq, Show)
 pub enum Order { Front, Forward, Backward, Back }

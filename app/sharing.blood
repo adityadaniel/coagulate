@@ -2,8 +2,6 @@ namespace app
 
 pub bundle Sharing = { share.Native }
 
-fn shared_dir(c: Core) -> str { std.path.join(c.dir, "shared") }
-
 fn told(r: Result<(), share.ShareError>, good: str, mut s: State) needs { shell.Mac } {
     match r { .Ok(_) => if !good.is_empty() { say(mut s, good) }, .Err(e) => say(mut s, e.message) }
 }
@@ -26,60 +24,6 @@ pub fn show_quick(_path: str, picture: str, mut s: State) needs { Sharing, shell
 
 /// Reads the text of a picture. The text goes to the clipboard when `ocr.done` comes.
 pub fn read_text(path: str, mut s: State) needs { Sharing, shell.Mac } { told(try share.ocr(path), "", mut s) }
-
-/// The Keychain account for the secret of the current service.
-fn secret_account(s: State) -> str { "${s.settings.upload.service}:${s.settings.upload.endpoint}" }
-
-pub fn save_secret(mut s: State) needs { Sharing, shell.Mac } {
-    let value = std.Redacted.new(std.mem.replace(mut s.secret, ""))
-    told(try share.secret_store(share.secret_service(), secret_account(s), value), "The secret is in the Keychain", mut s)
-    check_secret(mut s)
-}
-
-pub fn check_secret(mut s: State) needs { Sharing } {
-    let found = share.secret_read(share.secret_service(), secret_account(s)) ?? .None
-    s.has_secret = found.is_some()
-}
-
-/// Starts or stops the local share server, as the settings say.
-pub fn sharing_changed(mut s: State, c: Core) needs { Sharing, shell.Mac } {
-    let up = s.settings.upload
-    if up.enabled && up.service == "local" {
-        if share.server_port() == 0 {
-            let start = share.LocalShare { dir: shared_dir(c) }
-            if (try share.server_start(start.dir, start.port, start.lan)) is .Err(e) { say(mut s, e.message) }
-        }
-    } else { share.server_stop() }
-}
-
-/// The upload settings with their secret, or a sentence that says what is missing.
-fn upload_config(s: State, c: Core) -> Result<share.UploadConfig, str> needs { Sharing } {
-    let up = s.settings.upload
-    if up.service == "local" { return .Ok(share.UploadConfig.Local { config: share.LocalShare { dir: shared_dir(c) } }) }
-    if up.endpoint.is_empty() { return .Err("Set the upload address in Settings first.") }
-    let secret = share.secret_read(share.secret_service(), secret_account(s)) ?? .None
-    if up.service == "s3" {
-        let .Some(key) = secret else { return .Err("Save the S3 secret in Settings first.") }
-        return .Ok(share.UploadConfig.S3 { config: share.S3Upload {
-            endpoint: up.endpoint.clone(), region_name: up.s3_region.clone(), bucket: up.bucket.clone(), prefix: up.path_prefix.clone()
-            keys: share.AwsKeys { access_key: up.access_key_id.clone(), secret_key: key.clone(), session_token: std.Redacted.new("") }, public_url: up.public_url.clone()
-        } })
-    }
-    let headers: Vec<share.Header> = []
-    if secret is .Some(token) { headers.push(share.Header.new("Authorization", "Bearer ${token.expose()}")) }
-    .Ok(share.UploadConfig.Http { config: share.HttpUpload {
-        url: up.endpoint.clone(), method: .PostForm { field: "file" }, headers, link: .Json { path: "url" }
-    } })
-}
-
-/// Starts an upload. It never starts before the user turns uploads on.
-pub fn upload_file(path: str, mut s: State, c: Core) needs { Sharing, shell.Mac } {
-    if !s.settings.upload.enabled { say(mut s, "Turn on uploads in Settings, Sharing first."); s.settings_open = true; s.tab = 3; return }
-    match upload_config(s, c) {
-        .Err(text) => say(mut s, text)
-        .Ok(config) => { if (try share.upload(path, config)) is .Err(e) { say(mut s, e.message) } else { s.progress = "Uploading…" } }
-    }
-}
 
 /// The history id for a file: a capture, its thumbnail, or a picture that an editor exported.
 fn entry_for(path: str, c: Core) -> str {
@@ -111,17 +55,6 @@ pub fn sharing_event(e: native.Event, mut s: State, mut c: Core) needs { Mac, Sh
             for w in mut s.editors { if w.state.path == f[0] { editor.set_busy(mut w.state, "") } }
             say(mut s, if f.len() > 1 { f[1].clone() } else { "The text was not read." })
         }
-        "upload.progress" => if f.len() > 1 { s.progress = "Uploading: ${f[1]}%" }
-        "upload.done" => {
-            s.progress = ""
-            if f.len() < 2 { return }
-            let id = entry_for(f[0], c)
-            if !id.is_empty() { let _ = try c.history.set_link(id, f[1]) }
-            if s.settings.upload.copy_link { told(try share.copy_text(f[1], share.general_board()), "Link copied: ${f[1]}", mut s) }
-            else { say(mut s, "Uploaded: ${f[1]}") }
-            refresh_rows(mut s, c)
-        }
-        "upload.error" => { s.progress = ""; say(mut s, if f.len() > 1 { f[1].clone() } else { "The upload failed." }) }
         "pin.edit" => if f.len() > 1 { edit_path(f[1], mut s, mut c) }
         "quick" => if share.parse_quick(e.payload) is .Some(q) { quick_action(q, mut s, mut c) }
         _ => {}
@@ -151,7 +84,6 @@ fn quick_action(q: share.QuickAction, mut s: State, mut c: Core) needs { Mac, Sh
         "save" => if save_copy(e.path, e.mode, e.w, e.h, mut s, c) is .Some(out) { say(mut s, "Saved: ${out}") }
         "edit" => open_entry(e, mut s, mut c)
         "pin" => pin_picture(q.path, mut s)
-        "upload" => upload_file(e.path, mut s, c)
         "ocr" => read_text(q.path, mut s)
         _ => {}
     }
@@ -232,7 +164,7 @@ fn answer(r: Result<(), share.ShareError>, good: str, ix: u64, mut s: State) {
 }
 
 fn serve(r: editor.Request, ix: u64, id: u64, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
-    let leaves = match r { .Share { .. } | .Upload | .Drag => true, _ => false }
+    let leaves = match r { .Share { .. } | .Drag => true, _ => false }
     if leaves && s.editors[ix].state.is_exposed() {
         editor.notify(mut s.editors[ix].state, "The blur is off, so private parts are visible. Turn the marks on first.", .Bad)
         return
@@ -256,7 +188,6 @@ fn serve(r: editor.Request, ix: u64, id: u64, mut s: State, mut c: Core) needs {
         .Share { x, y } => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.share_sheet(p, .KeyWindow { x, y, w: 1.0, h: 1.0 }), "", ix, mut s) }
         .Drag => if export_editor(ix, mut s, mut c) is .Some(p) { answer(try share.begin_drag(p, 0), "", ix, mut s) }
         .Pin => if export_editor(ix, mut s, mut c) is .Some(p) { pin_picture(p, mut s) }
-        .Upload => if export_editor(ix, mut s, mut c) is .Some(p) { upload_file(p, mut s, c) }
         .PickBackground => {
             c.bg_for = id
             let start = if s.settings.background_path.is_empty() { "" } else { std.path.parent(s.settings.background_path) ?? "" }

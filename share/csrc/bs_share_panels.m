@@ -73,7 +73,7 @@ static int g_next_id = 1;
 static NSArray<NSArray<NSString *> *> *quick_actions(void) {
     return @[@[@"copy", @"doc.on.doc", @"Copy"], @[@"save", @"square.and.arrow.down", @"Save"],
              @[@"edit", @"pencil.tip", @"Edit"], @[@"pin", @"pin", @"Pin to screen"],
-             @[@"upload", @"link", @"Upload and copy link"], @[@"ocr", @"text.viewfinder", @"Copy text"],
+             @[@"ocr", @"text.viewfinder", @"Copy text"],
              @[@"close", @"xmark", @"Close"]];
 }
 

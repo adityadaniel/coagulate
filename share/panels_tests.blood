@@ -76,17 +76,17 @@ test "quick panels: actions, stack and time limit" {
         let one = quick_show(png, QuickOptions { dismiss_s: 0.0 })?
         let two = quick_show(png, QuickOptions { dismiss_s: 0.3, corner: .TopLeft })?
         assert quick_ids().len() == 2
-        for action in ["copy", "save", "upload", "ocr"] {
+        for action in ["copy", "save", "ocr"] {
             assert Kit.click(one, action) == 0
         }
         let seen: Vec<str> = []
-        while seen.len() < 5 {
+        while seen.len() < 4 {
             let .Some(q) = parse_quick(wait_for("quick").payload) else { break }
             assert q.path == png && (q.id == one) == (q.action != "timeout")
             seen.push(q.action.clone())
         }
         seen.sort()
-        assert std.text.join(seen, " ") == "copy ocr save timeout upload"
+        assert std.text.join(seen, " ") == "copy ocr save timeout"
         assert quick_ids().len() == 1 && !quick_close(two)
         assert Kit.click(one, "edit") == 0
         assert wait_for("quick").payload == "edit\t${png}\t${one}"

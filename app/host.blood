@@ -427,22 +427,19 @@ pub fn do_work(move msg: Msg, mut s: State, mut c: Core) needs { Mac, Sharing, s
                 s.settings.launch_at_login = !s.settings.launch_at_login
                 say(mut s, e.text)
             }
-            _ => sharing_changed(mut s, c)
+            _ => {}
         }
-        .SetService { .. } => { sharing_changed(mut s, c); check_secret(mut s) }
-        .SaveSecret => save_secret(mut s)
         .Close { win } => if win is .Editor { id } { close_editor(id, mut s) }
         .Do { act, id } => if c.history.get(id) is .Some(e) { act_on(act, e, mut s, mut c) }
         _ => {}
     }
 }
 
-fn act_on(act: Act, e: shell.Entry, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock, std.sys.Env } {
+fn act_on(act: Act, e: shell.Entry, mut s: State, mut c: Core) needs { Mac, Sharing, std.sys.Fs, std.sys.Clock } {
     match act {
         .Open => open_entry(e, mut s, mut c)
         .Copy => copy_file(e, mut s)
         .Pin => pin_picture(e.path, mut s)
-        .Upload => upload_file(e.path, mut s, c)
         .ReadText => read_text(e.path, mut s)
         .Reveal => if (try shell.reveal(e.path)) is .Err(err) { say(mut s, err.text) }
         .Gif | .Trim => {

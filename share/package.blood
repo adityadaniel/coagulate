@@ -12,8 +12,6 @@ Package {
                 "csrc/bs_share_clip.m"
                 "csrc/bs_share_panels.m"
                 "csrc/bs_share_ocr.m"
-                "csrc/bs_share_upload.m"
-                "csrc/bs_share_server.m"
                 "csrc/bs_share_testkit.m"
             ]
             c_flags: ["-fobjc-arc"]
@@ -27,7 +25,6 @@ Package {
                 "QuickLookThumbnailing"
                 "CoreImage"
                 "Vision"
-                "Security"
             ]
         }
     }
