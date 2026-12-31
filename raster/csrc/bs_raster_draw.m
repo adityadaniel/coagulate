@@ -98,7 +98,7 @@ static void draw_text(CGContextRef c, CGColorSpaceRef space, Reader *r) {
         // A layer as large as the picture is slow, so give it only the area of the text.
         double wide = 0;
         for (NSString *part in parts) {
-            CTLineRef line = make_line(part, size, false, NULL);
+            CTLineRef line = make_line(part, size, true, NULL);
             wide = MAX(wide, CTLineGetTypographicBounds(line, NULL, NULL, NULL));
             CFRelease(line);
         }
@@ -112,7 +112,7 @@ static void draw_text(CGContextRef c, CGColorSpaceRef space, Reader *r) {
     }
     CGColorRef ink = make_color(space, rgb, 1);
     for (NSUInteger i = 0; i < parts.count; i++) {
-        CTLineRef line = make_line(parts[i], size, false, ink);
+        CTLineRef line = make_line(parts[i], size, true, ink);
         CGFloat up = 0, down = 0;
         CTLineGetTypographicBounds(line, &up, &down, NULL);
         draw_line(c, line, x, y + step * i + (step - up - down) / 2 + up);

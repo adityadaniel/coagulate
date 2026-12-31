@@ -111,8 +111,9 @@ pub enum DrawOp {
     StrokePath { points: Vec<Point>, width: f64, color: u32, opacity: f64 }
     /// A closed polygon, non-zero winding.
     FillPath { points: Vec<Point>, color: u32, opacity: f64 }
-    /// The full outline of an arrow, 7 points: tail left, neck left, barb left, tip, barb right,
-    /// neck right, tail right. Fill it as one polygon, or as quad 0-1-5-6 and triangle 2-3-4.
+    /// The full outline of an arrow, around the shape once: the left side of the tapered shaft,
+    /// the barb, the tip, the other barb, the right side of the shaft, and the round tail.
+    /// Fill it as one polygon.
     Arrow { outline: Vec<Point>, color: u32, opacity: f64 }
     /// The stroke is centered on the edge. `radius` 0 gives square corners.
     StrokeRect { rect: Rect, radius: f64, width: f64, color: u32, opacity: f64 }
