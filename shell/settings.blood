@@ -26,22 +26,6 @@ pub fn ImageFormat.ext(f: ImageFormat) -> str { match f { .Png => "png", .Jpg =>
     pub loop_forever: bool = true
 }
 
-/// Where uploads go. It has no secrets: keep keys and tokens in the macOS Keychain.
-@derive(Eq, Show, std.Json) pub struct UploadConfig {
-    pub enabled: bool = false
-    /// The kind of server: `local`, `http` or `s3`.
-    pub service: str = "local"
-    pub endpoint: str = ""
-    pub bucket: str = ""
-    pub s3_region: str = ""
-    pub path_prefix: str = ""
-    /// The public id of the key. The secret is not here.
-    pub access_key_id: str = ""
-    /// The public address in front of the file name.
-    pub public_url: str = ""
-    pub copy_link: bool = true
-}
-
 @derive(Eq, std.Json) pub struct Settings {
     pub version: u64 = 1
     pub hotkeys: Vec<Binding> = default_bindings()
@@ -77,8 +61,7 @@ pub fn ImageFormat.ext(f: ImageFormat) -> str { match f { .Png => "png", .Jpg =>
     pub launch_at_login: bool = false
     pub record: RecordOptions = RecordOptions {}
     pub gif: GifOptions = GifOptions {}
-    pub upload: UploadConfig = UploadConfig {}
-    /// Fields of a newer version. They stay in the file.
+    /// Fields of a newer or removed version. They stay in the file.
     @std.Json(omit_empty) pub extra: Vec<Extra> = []
 }
 
@@ -151,12 +134,11 @@ pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
     let known = ["version", "hotkeys", "save_folder", "naming", "next_number", "format", "jpeg_quality", "sounds",
         "sound_name", "copy_after_capture", "save_after_capture", "show_quick_panel", "quick_panel_seconds", "pin_fade",
         "include_cursor", "hide_desktop_icons", "window_shadow", "window_background", "background_path",
-        "timer_seconds", "history_limit", "show_dock_icon", "launch_at_login", "record", "gif", "upload", "extra"]
+        "timer_seconds", "history_limit", "show_dock_icon", "launch_at_login", "record", "gif", "extra"]
     let extra = extra_of(c, known)?
     let empty = std.json.Cursor.new("{}")
     let rec = object_or(c, "record", empty)
     let gif = object_or(c, "gif", empty)
-    let up = object_or(c, "upload", empty)
     let s = Settings {
         version: d.version
         hotkeys: read_bindings(c)
@@ -197,17 +179,6 @@ pub fn Settings.from_json(text: str) -> Settings fails { std.json.Bad } {
             fps: pick(gif, "fps", d.gif.fps)
             max_width: pick(gif, "max_width", d.gif.max_width)
             loop_forever: pick(gif, "loop_forever", d.gif.loop_forever)
-        }
-        upload: UploadConfig {
-            enabled: pick(up, "enabled", d.upload.enabled)
-            service: pick(up, "service", d.upload.service)
-            endpoint: pick(up, "endpoint", d.upload.endpoint)
-            bucket: pick(up, "bucket", d.upload.bucket)
-            s3_region: pick(up, "s3_region", d.upload.s3_region)
-            path_prefix: pick(up, "path_prefix", d.upload.path_prefix)
-            access_key_id: pick(up, "access_key_id", d.upload.access_key_id)
-            public_url: pick(up, "public_url", d.upload.public_url)
-            copy_link: pick(up, "copy_link", d.upload.copy_link)
         }
         extra
     }

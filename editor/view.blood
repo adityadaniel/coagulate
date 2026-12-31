@@ -49,7 +49,6 @@ priv fn top_bar(s: State, mut v: ui.View<Msg>) {
         upright(mut v, "r2")
         v.spacer("g4", fixed(6.0), fixed(1.0))
         icon_button(mut v, "pin", "pin", "Pin on the screen", "", IconLook { enabled: live }, .Ask(.Pin))
-        icon_button(mut v, "upload", "link", "Upload and copy a link", "", IconLook { enabled: live && s.busy.is_empty() }, .Ask(.Upload))
         icon_button(mut v, "share", "square.and.arrow.up", "Share", "", IconLook { enabled: live, side: .BelowLeft }, .Ask(.Share))
         v.spacer("g5", fixed(6.0), fixed(1.0))
         drag_chip(mut v, live)

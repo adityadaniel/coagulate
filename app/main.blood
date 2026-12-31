@@ -78,8 +78,6 @@ fn start_app(mut s: State, mut c: Core) needs { Mac, Sharing } {
     apply_keys(mut s)
     refresh_system_keys(mut s, c)
     build_menu(s, c)
-    check_secret(mut s)
-    sharing_changed(mut s, c)
     if s.key_problems.len() > 0 { s.notice = "Some shortcuts are not available. See Settings, Shortcuts." }
 }
 
@@ -120,7 +118,6 @@ pub fn main() -> u8 {
             turn(mut r, mut s, mut c)
         }
         share.unpin_all()
-        share.server_stop()
         shell.unregister_all_hotkeys()
         shell.remove_menu()
         0

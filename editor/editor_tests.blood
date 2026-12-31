@@ -287,13 +287,13 @@ test "the action controls queue their requests one time" {
     g.letter('c', cmd())
     g.letter('s', cmd())
     g.letter('s', cmd_shift())
-    for n in ["pin", "upload", "ocr", "shield"] { g.click(top_id(n).child("hit")) }
+    for n in ["pin", "ocr", "shield"] { g.click(top_id(n).child("hit")) }
     let got = take_requests(mut g.s)
-    assert got.len() == 7
+    assert got.len() == 6
     assert got[0] is .Copy
     assert got[1] == Request.Save { source: "" }
     assert got[2] == Request.SaveAs { name: "shot" }
-    assert got[3] is .Pin && got[4] is .Upload && got[5] is .Ocr { .. } && got[6] is .HideSensitive { .. }
+    assert got[3] is .Pin && got[4] is .Ocr { .. } && got[5] is .HideSensitive { .. }
     assert take_requests(mut g.s).len() == 0
     let share = top_id("share").child("hit")
     g.click(share)

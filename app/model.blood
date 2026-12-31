@@ -9,11 +9,11 @@ pub fn product_name() -> str { "Coagulate" }
 
 @derive(Copy, Eq) pub enum Flag {
     Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, HideIcons, Shadow, WindowBg, Dock, Login
-    Mic, SystemAudio, Webcam, RecCursor, Halo, Clicks, Keys, CamRound, PinFade, GifLoop, UploadOn, CopyLink
+    Mic, SystemAudio, Webcam, RecCursor, Halo, Clicks, Keys, CamRound, PinFade, GifLoop
 }
 @derive(Copy, Eq) pub enum Number { Quality, Timer, Keep, QuickSeconds, RecFps, GifFps, GifWidth }
-@derive(Copy, Eq) pub enum Text { Naming, Endpoint, Bucket, Zone, Prefix, KeyId, PublicUrl, Secret }
-@derive(Copy, Eq) pub enum Act { Open, Copy, Pin, Upload, Gif, Trim, Reveal, ReadText, Forget, Delete }
+@derive(Copy, Eq) pub enum Text { Naming }
+@derive(Copy, Eq) pub enum Act { Open, Copy, Pin, Gif, Trim, Reveal, ReadText, Forget, Delete }
 
 pub enum Msg {
     Wake
@@ -24,12 +24,10 @@ pub enum Msg {
     SetNumber { which: Number, value: f32 }
     SetText { which: Text, value: str }
     SetFormat { ix: u64 }
-    SetService { ix: u64 }
     SetCorner { ix: u64 }
     PickFolder
     RecordKey { command: str }
     ClearKey { command: str }
-    SaveSecret
     Query { text: str }
     Filter { ix: u64 }
     Pick { id: str }
@@ -60,8 +58,6 @@ pub struct State {
     pub screen_ok: bool = false
     pub notice: str = ""
     pub key_problems: Vec<shell.BindingProblem> = []
-    pub secret: str = ""
-    pub has_secret: bool = false
     pub thumbs: Vec<Thumb> = []
     pub trim_start: f32 = 0.0
     /// 0 is the end of the video.
@@ -85,8 +81,6 @@ pub struct EditorWindow {
 /// A thumbnail that is on the GPU.
 pub struct Thumb { pub id: str, pub image: ui.ImageId, pub w: f32, pub h: f32 }
 
-pub fn services() -> [str; 3] { ["local", "http", "s3"] }
-
 pub fn flag_of(s: shell.Settings, f: Flag) -> bool {
     match f {
         .Sounds => s.sounds, .CopyAfter => s.copy_after_capture, .SaveAfter => s.save_after_capture
@@ -96,7 +90,7 @@ pub fn flag_of(s: shell.Settings, f: Flag) -> bool {
         .Mic => s.record.microphone, .SystemAudio => s.record.system_audio, .Webcam => s.record.webcam
         .RecCursor => s.record.cursor, .Halo => s.record.halo, .Clicks => s.record.clicks
         .Keys => s.record.keys, .CamRound => s.record.webcam_round, .PinFade => s.pin_fade
-        .GifLoop => s.gif.loop_forever, .UploadOn => s.upload.enabled, .CopyLink => s.upload.copy_link
+        .GifLoop => s.gif.loop_forever
     }
 }
 
@@ -110,7 +104,7 @@ pub fn flip(mut s: shell.Settings, f: Flag) {
         .Mic => s.record.microphone = on, .SystemAudio => s.record.system_audio = on, .Webcam => s.record.webcam = on
         .RecCursor => s.record.cursor = on, .Halo => s.record.halo = on, .Clicks => s.record.clicks = on
         .Keys => s.record.keys = on, .CamRound => s.record.webcam_round = on, .PinFade => s.pin_fade = on
-        .GifLoop => s.gif.loop_forever = on, .UploadOn => s.upload.enabled = on, .CopyLink => s.upload.copy_link = on
+        .GifLoop => s.gif.loop_forever = on
     }
 }
 
@@ -132,10 +126,7 @@ pub fn set_number(mut s: shell.Settings, n: Number, value: f32) {
 
 pub fn set_text(mut s: State, which: Text, move value: str) {
     match which {
-        .Naming => s.settings.naming = move value, .Endpoint => s.settings.upload.endpoint = move value
-        .Bucket => s.settings.upload.bucket = move value, .Zone => s.settings.upload.s3_region = move value
-        .Prefix => s.settings.upload.path_prefix = move value, .KeyId => s.settings.upload.access_key_id = move value
-        .PublicUrl => s.settings.upload.public_url = move value, .Secret => s.secret = move value
+        .Naming => s.settings.naming = move value
     }
 }
 
@@ -197,9 +188,8 @@ pub fn on(mut s: State, move msg: Msg, mut cmds: ui.Cmds<Msg>) {
         .Filter { ix } => { s.filter = ix; s.todo.push(Msg.Filter { ix }) }
         .Toggle { flag } => { flip(mut s.settings, flag); s.dirty = true; s.todo.push(Msg.Toggle { flag }) }
         .SetNumber { which, value } => { set_number(mut s.settings, which, value); s.dirty = true }
-        .SetText { which, value } => { set_text(mut s, which, move value); if which != .Secret { s.dirty = true } }
+        .SetText { which, value } => { set_text(mut s, which, move value); s.dirty = true }
         .SetFormat { ix } => { s.settings.format = if ix == 1 { .Jpg } else { .Png }; s.dirty = true }
-        .SetService { ix } => { s.settings.upload.service = services()[std.num.min(ix, 2)].clone(); s.dirty = true; s.todo.push(Msg.SetService { ix }) }
         .SetCorner { ix } => { s.settings.record.webcam_corner = std.num.min(ix, 3); s.dirty = true }
         other => s.todo.push(move other)
     }

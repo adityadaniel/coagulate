@@ -15,7 +15,7 @@ Each package is a folder at the root. One owner writes each folder.
 | `raster` | Image load, save, crop, mask, blur, pixelate, stitch, draw-op rendering, backgrounds | 3, 5, 10-12, 15 |
 | `capture` | Screen capture, selection overlay, lasso, countdown, scroll capture | 2-5, 19 |
 | `record` | Video, microphone, webcam, cursor and click effects, GIF, trim | 6-8 |
-| `share` | Pin panels, clipboard, drag, share sheet, OCR, sensitive text, upload | 13-17 |
+| `share` | Pin panels, clipboard, drag, share sheet, OCR, sensitive text | 13-17 |
 | `shell` | Status item, global hotkeys, settings, naming, history store | 18-20 |
 | `editor` | `pkg/ui` editor window: state, draw, update | 9-13, 15 |
 | `app` | `main`, the window runner, launcher, history and settings windows | 1, 18-20 |
@@ -64,9 +64,6 @@ Dependencies: `annotate` has none. `raster` uses `annotate`. `capture`, `record`
 | `ocr.boxes` | path, then `x,y,w,h,text` fields (text escaped) | `share` |
 | `ocr.detail` | as `ocr.boxes`, with the parts of each line | `share` |
 | `ocr.codes` | path, then code fields | `share` |
-| `upload.progress` | path, percent | `share` |
-| `upload.done` | path, link | `share` |
-| `upload.error` | path, message | `share` |
 | `pin.closed` | pin id | `share` |
 | `pin.edit` | pin id, path | `share` |
 | `quick` | action, path, panel id | `share` |
@@ -127,8 +124,7 @@ capture.windows() ; capture.displays()
 record.start(options) ; record.stop() ; record.pause(on) ; record.export_gif(path, out, options) ; record.trim(...)
 
 // share
-share.copy_image, copy_text, share_sheet, begin_drag, pin, unpin, ocr, ocr_boxes, find_sensitive,
-upload(path, config)
+share.copy_image, copy_text, share_sheet, begin_drag, pin, unpin, ocr, ocr_boxes, find_sensitive
 
 // shell
 shell.install_menu, set_menu, register_hotkeys, Settings (load, save), file_name(template, ...),

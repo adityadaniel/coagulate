@@ -19,9 +19,9 @@ editor for marks and text.
   emoji and crop, with undo. It can find and blur sensitive text. The Background tool puts the picture
   on a gradient wallpaper, a blurred copy of the picture, your own picture, or a plain color, with
   padding, inset, auto-balance, shadow, corners, alignment and an output ratio.
-- **Sharing:** clipboard, PNG or JPG files, drag and drop, share sheet, pinned pictures, text
-  recognition, and upload with a link. A new capture shows a small quick panel in the corner, and
-  closes it after a time that you set.
+- **Sharing:** clipboard, PNG or JPG files, drag and drop, share sheet, pinned pictures, and text
+  recognition. A new capture shows a small quick panel in the corner, and closes it after a time
+  that you set.
 - **History and settings:** search old captures, and change shortcuts, file names, folders and formats.
   Each capture is saved in the save folder.
 
@@ -82,16 +82,6 @@ the old values, so you can turn the macOS shortcuts back on.
 | 4 | Freehand shape | 9 | History |
 | 5 | After a delay | 0 | Launcher |
 
-## Uploads
-
-Uploads are off until you turn them on in Settings, Sharing. A capture can go to:
-
-- **This Mac:** a local server. The links work only on this Mac, while the app runs.
-- **Web address:** your own server that accepts a file form.
-- **S3 storage:** a bucket with an S3 interface.
-
-Secrets go to the macOS Keychain, not to the settings file.
-
 ## Your files
 
 - Captures, history and settings: `~/Library/Application Support/Coagulate`
@@ -125,12 +115,10 @@ See [ARCHITECTURE.md](ARCHITECTURE.md) for the package rules, events and command
 
 ## Known limits
 
-- Not tested yet: a real camera and microphone, a second display, automatic scrolling in other apps,
-  and uploads to a real web server or S3 service.
+- Not tested yet: a real camera and microphone, a second display, and automatic scrolling in other apps.
 - If accurate text recognition takes more than 8 seconds, a faster and less exact method is used.
   Always check the result of "hide sensitive".
 - The windows stop for a short time while a very long scrolling capture is joined.
-- The upload secret is visible while you type it, because Blood's `ui` has no password field.
 - A rotated video from another app is not turned in a GIF.
 
 ## License

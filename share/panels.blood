@@ -11,7 +11,7 @@ namespace share
 
 /// Shows the quick-access panel for a new capture and returns its id. More panels stack.
 /// Its buttons post `quick` with an action id, the path and the panel id. The action ids are
-/// `copy`, `save`, `edit`, `pin`, `upload`, `ocr`, `close`, `drag` and `timeout`.
+/// `copy`, `save`, `edit`, `pin`, `ocr`, `close`, `drag` and `timeout`.
 /// The panel closes itself after `edit`, `pin`, `close`, `drag` and `timeout`.
 pub fn quick_show(path: str, options: QuickOptions) -> i32 needs { Native } fails { ShareError } {
     check_path("quick", path)?

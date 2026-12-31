@@ -8,8 +8,8 @@ fn after(move msgs: Vec<Msg>) -> State {
 }
 
 test "each switch changes its own setting" {
-    let all: [Flag; 22] = [.Sounds, .CopyAfter, .SaveAfter, .QuickPanel, .Cursor, .HideIcons, .Shadow, .WindowBg, .Dock, .Login, .Mic,
-        .SystemAudio, .Webcam, .RecCursor, .Halo, .Clicks, .Keys, .CamRound, .PinFade, .GifLoop, .UploadOn, .CopyLink]
+    let all: [Flag; 20] = [.Sounds, .CopyAfter, .SaveAfter, .QuickPanel, .Cursor, .HideIcons, .Shadow, .WindowBg, .Dock, .Login, .Mic,
+        .SystemAudio, .Webcam, .RecCursor, .Halo, .Clicks, .Keys, .CamRound, .PinFade, .GifLoop]
     for f in all {
         let s = after([Msg.Toggle { flag: f }])
         assert s.dirty
@@ -32,13 +32,6 @@ test "a capture is saved to the folder and the quick panel has a time limit by d
     assert d.show_quick_panel && d.quick_panel_seconds == 8
     assert d.window_background && d.background_path.is_empty()
     assert d.hide_desktop_icons
-}
-
-test "a typed secret does not go to the settings file" {
-    let s = after([Msg.SetText { which: .Secret, value: "hunter2" }])
-    assert !s.dirty
-    assert s.secret == "hunter2"
-    assert !s.settings.to_json().contains("hunter2")
 }
 
 test "system work goes to the queue" {

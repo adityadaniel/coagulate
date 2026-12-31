@@ -154,7 +154,6 @@ test "settings go to JSON and back" {
     s.jpeg_quality = 55
     s.record.microphone = true
     s.gif.fps = 20
-    s.upload.endpoint = "https://files.example.test/up"
     s.quick_panel_seconds = 15
     s.window_background = false
     s.hide_desktop_icons = false
@@ -168,7 +167,7 @@ test "settings go to JSON and back" {
 }
 
 test "missing, wrong and unknown fields" {
-    let s = Settings.from_json(r#"{"format":"jpg","jpeg_quality":900,"sounds":"loud","timer_seconds":-4,"naming":"  ","record":{"fps":60,"new":1},"gif":7,"hotkeys":[{"command":"capture.area","shortcut":"ctrl+shift+1"},{"bad":1}],"future":{"a":[1,2]}}"#)?
+    let s = Settings.from_json(r#"{"format":"jpg","jpeg_quality":900,"sounds":"loud","timer_seconds":-4,"naming":"  ","record":{"fps":60,"new":1},"gif":7,"upload":{"enabled":true,"service":"s3"},"hotkeys":[{"command":"capture.area","shortcut":"ctrl+shift+1"},{"bad":1}],"future":{"a":[1,2]}}"#)?
     assert s.format == .Jpg
     assert s.jpeg_quality == 100
     assert s.sounds
@@ -185,11 +184,12 @@ test "missing, wrong and unknown fields" {
     // The default of this command is taken by the user, so it stays without a shortcut.
     assert s.shortcut_of("capture.fullscreen") == ""
     assert s.shortcut_of("capture.window") == "ctrl+shift+3"
-    assert s.extra.len() == 1
+    assert s.extra.len() == 2
     assert s.to_json().contains("\"future\"")
+    assert s.to_json().contains("\"upload\"")
     let again = Settings.from_json(s.to_json())?
     assert again.to_json() == s.to_json()
-    assert again.extra[0].raw.contains("[")
+    assert again.extra.any { e => e.raw.contains("[") }
     assert (try Settings.from_json("[1]")).is_err()
     assert (try Settings.from_json("{\"sounds\":true")).is_err()
     assert (try Settings.from_json("")).is_err()
@@ -245,22 +245,21 @@ test "history adds, sorts, finds and loads again" {
         let h = History.load("/app")?
         let a = h.add(shot("/p/one.png", "Safari", 1000))?
         let b = h.add(Entry { kind: .Video, ocr: "Total ÉCLAIR price\n42 USD", tags: ["work"], ..shot("/p/two.mp4", "Notes", 3000) })?
-        let c = h.add(Entry { kind: .Gif, link: "https://x.test/abc", ..shot("/p/three.gif", "Safari", 2000) })?
+        let c = h.add(Entry { kind: .Gif, ..shot("/p/three.gif", "Safari", 2000) })?
         assert [e.id.clone() for e in h.all()] == [b.clone(), c.clone(), a.clone()]
         assert h.search("safari").len() == 2
-        assert h.search("SAFARI abc").len() == 1
+        assert h.search("SAFARI three.gif").len() == 1
         assert h.search("price notes éclair work").len() == 1
         assert h.search("price safari").is_empty()
         assert h.search("", .Only { kind: .Video }, 5)[0].id == b
         assert h.search("safari", .Only { kind: .Video }, 5).is_empty()
         assert h.search("", .All, 2).len() == 2
         assert h.search("1970-01-01 10x20").len() == 3
-        assert h.set_link(a, "https://y.test/1")?
         assert h.set_ocr(a, "hello")?
         assert !h.set_ocr("nope", "hello")?
         let again = History.load("/app")?
         assert again.all() == h.all()
-        assert again.search("hello y.test").len() == 1
+        assert again.search("hello safari").len() == 1
         // Ids are not used again.
         assert again.remove(b, false)? == Removed.EntryOnly
         assert again.add(shot("/p/four.png", "", 9))? == "4"

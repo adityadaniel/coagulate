@@ -357,7 +357,6 @@ priv fn ask(mut s: State, what: Ask) {
         .SaveAs => .SaveAs { name: stem(s.name) }
         .Share => .Share { x: s.canvas.w + (RAIL_W + PANEL_W - SHARE_RIGHT).to_f64(), y: (TOP_H - 8.0).to_f64() }
         .Pin => .Pin
-        .Upload => .Upload
         .Ocr => .Ocr { source: s.path.clone() }
         .HideSensitive => .HideSensitive { source: s.path.clone() }
         .Close => .Close
