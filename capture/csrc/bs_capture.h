@@ -18,7 +18,7 @@ typedef struct {
     double x, y, w, h;
     int32_t mode;
     uint32_t target;
-    int32_t delay, cursor, shadow, loupe, crosshair, snap, adjust, hide_app, auto_scroll, max_frames;
+    int32_t delay, cursor, shadow, loupe, crosshair, snap, adjust, hide_app, hide_icons, auto_scroll, max_frames;
 } BSOptions;
 
 @interface BSWindowInfo : NSObject
@@ -68,9 +68,9 @@ double bs_capture_scale(CGDirectDisplayID display);
 CGDirectDisplayID bs_capture_display_at(CGPoint p);
 void bs_capture_register_overlay(NSWindow *w, BOOL on); // excluded from every capture
 NSSet<NSNumber *> *bs_capture_overlay_ids(void);
-SCContentFilter *bs_capture_filter_sync(CGDirectDisplayID display, NSSet<NSNumber *> *skip, BOOL skip_own, NSError **err);
+SCContentFilter *bs_capture_filter_sync(CGDirectDisplayID display, NSSet<NSNumber *> *skip, BOOL skip_own, BOOL hide_icons, NSError **err);
 CGImageRef bs_capture_grab_filter_sync(SCContentFilter *filter, CGRect local, double scale, BOOL cursor, NSError **err) CF_RETURNS_RETAINED;
-CGImageRef bs_capture_grab_rect_sync(CGDirectDisplayID display, CGRect local, BOOL cursor, NSSet<NSNumber *> *skip, BOOL skip_own, NSError **err) CF_RETURNS_RETAINED;
+CGImageRef bs_capture_grab_rect_sync(CGDirectDisplayID display, CGRect local, BOOL cursor, NSSet<NSNumber *> *skip, BOOL skip_own, BOOL hide_icons, NSError **err) CF_RETURNS_RETAINED;
 CGImageRef bs_capture_grab_window_sync(CGWindowID window, BOOL shadow, BOOL cursor, NSError **err) CF_RETURNS_RETAINED;
 NSMutableData *bs_capture_rgba(CGImageRef image);
 CGImageRef bs_capture_image(NSData *rgba, size_t w, size_t h) CF_RETURNS_RETAINED;

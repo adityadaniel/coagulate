@@ -126,7 +126,7 @@ static BOOL differs(NSData *a, NSData *b, Compare c) {
 static void run(CGDirectDisplayID display, CGRect local, NSString *folder, BSOptions opt, NSSet *skip, BOOL own) {
     NSError *err = nil;
     double scale = bs_capture_scale(display);
-    SCContentFilter *filter = bs_capture_filter_sync(display, skip, opt.hide_app, &err);
+    SCContentFilter *filter = bs_capture_filter_sync(display, skip, opt.hide_app, opt.hide_icons, &err);
     if (!filter) { bs_capture_fail(err.localizedDescription); return; }
     CGRect d = CGDisplayBounds(display);
     CGPoint mid = CGPointMake(d.origin.x + CGRectGetMidX(local), d.origin.y + CGRectGetMidY(local));

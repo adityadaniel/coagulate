@@ -34,6 +34,8 @@ pub struct Options {
     pub adjust: bool = false
     /// Leave the windows of this app out of the picture.
     pub hide_app: bool = true
+    /// Leave the desktop icons out of the picture. The icons stay on the screen.
+    pub hide_icons: bool = true
     /// Scroll automatically when the permission allows it.
     pub auto_scroll: bool = true
     pub max_frames: i32 = 120
@@ -121,7 +123,7 @@ pub fn native_options(mode: Mode, o: Options) -> NativeOptions {
         mode: mode.code(), target
         delay: std.num.max(o.delay, 0)
         cursor: flag(o.cursor), shadow: flag(o.shadow), loupe: flag(o.loupe), crosshair: flag(o.crosshair)
-        snap: flag(o.snap), adjust: flag(o.adjust), hide_app: flag(o.hide_app), auto_scroll: flag(o.auto_scroll)
+        snap: flag(o.snap), adjust: flag(o.adjust), hide_app: flag(o.hide_app), hide_icons: flag(o.hide_icons), auto_scroll: flag(o.auto_scroll)
         max_frames: std.num.max(o.max_frames, 1)
     }
 }

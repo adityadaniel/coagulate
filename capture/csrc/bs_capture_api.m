@@ -67,7 +67,7 @@ static void write_done(CGImageRef img, double scale, CGRect global, NSString *po
     bs_capture_finish(@"capture.done", [NSString stringWithFormat:@"%@\t%@\t%@\t%@", label, g_bs_path, rect_text(global), points ?: @""]);
 }
 
-static CGImageRef grab_all(BOOL cursor, NSSet *skip, BOOL skip_own, double *scale, CGRect *bounds, NSError **err) CF_RETURNS_RETAINED {
+static CGImageRef grab_all(BOOL cursor, NSSet *skip, BOOL skip_own, BOOL hide_icons, double *scale, CGRect *bounds, NSError **err) CF_RETURNS_RETAINED {
     CGDirectDisplayID ids[16];
     uint32_t n = 0;
     CGGetActiveDisplayList(16, ids, &n);
@@ -82,7 +82,7 @@ static CGImageRef grab_all(BOOL cursor, NSSet *skip, BOOL skip_own, double *scal
     BOOL ok = c != NULL;
     for (uint32_t i = 0; ok && i < n; i++) {
         CGRect b = CGDisplayBounds(ids[i]);
-        CGImageRef img = bs_capture_grab_rect_sync(ids[i], (CGRect){CGPointZero, b.size}, cursor, skip, skip_own, err);
+        CGImageRef img = bs_capture_grab_rect_sync(ids[i], (CGRect){CGPointZero, b.size}, cursor, skip, skip_own, hide_icons, err);
         if (!img) { ok = NO; break; }
         CGContextDrawImage(c, CGRectMake((b.origin.x - u.origin.x) * k, (CGRectGetMaxY(u) - CGRectGetMaxY(b)) * k, b.size.width * k, b.size.height * k), img);
         CGImageRelease(img);
@@ -104,7 +104,7 @@ void bs_capture_live(BSMode mode, CGDirectDisplayID display, CGRect global, CGWi
         double k = bs_capture_scale(display);
         NSString *pts = nil;
         if (mode == BSModeAll) {
-            img = grab_all(o.cursor, skip, o.hide_app, &k, &at, &err);
+            img = grab_all(o.cursor, skip, o.hide_app, o.hide_icons, &k, &at, &err);
         } else if (window) {
             img = bs_capture_grab_window_sync(window, o.shadow, o.cursor, &err);
         } else {
@@ -117,7 +117,7 @@ void bs_capture_live(BSMode mode, CGDirectDisplayID display, CGRect global, CGWi
             }
             CGRect local = CGRectMake(px[0] / k, px[1] / k, px[2] / k, px[3] / k);
             at = CGRectOffset(local, d.origin.x, d.origin.y);
-            img = bs_capture_grab_rect_sync(display, local, o.cursor, skip, o.hide_app, &err);
+            img = bs_capture_grab_rect_sync(display, local, o.cursor, skip, o.hide_app, o.hide_icons, &err);
             if (points) pts = points_text(points, k, px[0], px[1], px[2], px[3]);
         }
         if (!img) { bs_capture_fail(err.localizedDescription); return; }
@@ -164,13 +164,13 @@ void bs_capture_picked(BSPick *k, BOOL headless) {
     });
 }
 
-static BSShot *freeze(CGDirectDisplayID id, BOOL cursor, NSSet *skip, BOOL skip_own, NSError **err) {
+static BSShot *freeze(CGDirectDisplayID id, BOOL cursor, NSSet *skip, BOOL skip_own, BOOL hide_icons, NSError **err) {
     CGRect b = CGDisplayBounds(id);
     BSShot *s = [BSShot new];
     s.displayID = id;
     s.frame = b;
     for (int pass = 0; pass < (cursor ? 2 : 1); pass++) {
-        CGImageRef i = bs_capture_grab_rect_sync(id, (CGRect){CGPointZero, b.size}, pass == 1, skip, skip_own, err);
+        CGImageRef i = bs_capture_grab_rect_sync(id, (CGRect){CGPointZero, b.size}, pass == 1, skip, skip_own, hide_icons, err);
         if (!i) return nil;
         s.pw = CGImageGetWidth(i); s.ph = CGImageGetHeight(i);
         if (pass == 0) s.rgba = bs_capture_rgba(i); else s.cursorRgba = bs_capture_rgba(i);
@@ -191,7 +191,7 @@ static void open_overlay(void) {
         NSMutableArray *shots = [NSMutableArray array];
         NSError *err = nil;
         for (uint32_t i = 0; i < n; i++) {
-            BSShot *s = freeze(ids[i], o.cursor, skip, o.hide_app, &err);
+            BSShot *s = freeze(ids[i], o.cursor, skip, o.hide_app, o.hide_icons, &err);
             if (s) [shots addObject:s];
         }
         dispatch_async(dispatch_get_main_queue(), ^{

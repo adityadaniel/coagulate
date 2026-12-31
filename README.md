@@ -11,8 +11,9 @@ editor for marks and text.
 ## Features
 
 - **Capture:** area, window, full screen, one display, freehand shape, delay, and scrolling pages.
-  A window capture can sit on the desktop wallpaper or on a picture of your choice, with a shadow and
-  rounded corners. Turn this off to get the usual window picture.
+  Desktop icons stay out of the picture by default; you can turn this off in Settings. A window capture
+  can sit on the desktop wallpaper or on a picture of your choice, with a shadow and rounded corners.
+  Turn this off to get the usual window picture.
 - **Recording:** video with microphone, Mac sound, webcam, pointer and click effects. Trim and GIF export.
 - **Editor:** arrows, lines, shapes, pen, text, blur, pixelate, highlighter, magnifier, step numbers,
   emoji and crop, with undo. It can find and blur sensitive text. The Background tool puts the picture
