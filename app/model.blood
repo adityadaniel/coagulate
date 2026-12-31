@@ -8,7 +8,7 @@ pub fn product_name() -> str { "Coagulate" }
 @derive(Copy, Eq) pub enum Win { Anchor, Launcher, History, Settings, Onboarding, Editor { id: u64 } }
 
 @derive(Copy, Eq) pub enum Flag {
-    Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, Shadow, WindowBg, Dock, Login
+    Sounds, CopyAfter, SaveAfter, QuickPanel, Cursor, HideIcons, Shadow, WindowBg, Dock, Login
     Mic, SystemAudio, Webcam, RecCursor, Halo, Clicks, Keys, CamRound, PinFade, GifLoop, UploadOn, CopyLink
 }
 @derive(Copy, Eq) pub enum Number { Quality, Timer, Keep, QuickSeconds, RecFps, GifFps, GifWidth }
@@ -90,7 +90,7 @@ pub fn services() -> [str; 3] { ["local", "http", "s3"] }
 pub fn flag_of(s: shell.Settings, f: Flag) -> bool {
     match f {
         .Sounds => s.sounds, .CopyAfter => s.copy_after_capture, .SaveAfter => s.save_after_capture
-        .QuickPanel => s.show_quick_panel, .Cursor => s.include_cursor, .Shadow => s.window_shadow
+        .QuickPanel => s.show_quick_panel, .Cursor => s.include_cursor, .HideIcons => s.hide_desktop_icons, .Shadow => s.window_shadow
         .WindowBg => s.window_background
         .Dock => s.show_dock_icon, .Login => s.launch_at_login
         .Mic => s.record.microphone, .SystemAudio => s.record.system_audio, .Webcam => s.record.webcam
@@ -104,7 +104,7 @@ pub fn flip(mut s: shell.Settings, f: Flag) {
     let on = !flag_of(s, f)
     match f {
         .Sounds => s.sounds = on, .CopyAfter => s.copy_after_capture = on, .SaveAfter => s.save_after_capture = on
-        .QuickPanel => s.show_quick_panel = on, .Cursor => s.include_cursor = on, .Shadow => s.window_shadow = on
+        .QuickPanel => s.show_quick_panel = on, .Cursor => s.include_cursor = on, .HideIcons => s.hide_desktop_icons = on, .Shadow => s.window_shadow = on
         .WindowBg => s.window_background = on
         .Dock => s.show_dock_icon = on, .Login => s.launch_at_login = on
         .Mic => s.record.microphone = on, .SystemAudio => s.record.system_audio = on, .Webcam => s.record.webcam = on

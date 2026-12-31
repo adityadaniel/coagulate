@@ -87,15 +87,18 @@ static SCShareableContent *content_sync(BOOL on_screen, NSError **err) {
     return got;
 }
 
-SCContentFilter *bs_capture_filter_sync(CGDirectDisplayID display, NSSet<NSNumber *> *skip, BOOL skip_own, NSError **err) {
+SCContentFilter *bs_capture_filter_sync(CGDirectDisplayID display, NSSet<NSNumber *> *skip, BOOL skip_own, BOOL hide_icons, NSError **err) {
     SCShareableContent *c = content_sync(YES, err);
     if (!c) return nil;
     SCDisplay *found = nil;
     for (SCDisplay *d in c.displays) if (d.displayID == display) found = d;
     if (!found) { if (err) *err = make_error(@"The display is not connected"); return nil; }
+    NSInteger icon_layer = (NSInteger)CGWindowLevelForKey(kCGDesktopIconWindowLevelKey);
     NSMutableArray<SCWindow *> *out = [NSMutableArray array];
-    for (SCWindow *w in c.windows)
-        if ([skip containsObject:@(w.windowID)] || (skip_own && w.owningApplication.processID == getpid())) [out addObject:w];
+    for (SCWindow *w in c.windows) {
+        BOOL icons = hide_icons && w.windowLayer == icon_layer; // the Finder desktop icons
+        if (icons || [skip containsObject:@(w.windowID)] || (skip_own && w.owningApplication.processID == getpid())) [out addObject:w];
+    }
     return [[SCContentFilter alloc] initWithDisplay:found excludingWindows:out];
 }
 
@@ -139,13 +142,14 @@ static CGImageRef cli_sync(NSArray<NSString *> *args, BOOL cursor, NSError **err
     return img;
 }
 
-CGImageRef bs_capture_grab_rect_sync(CGDirectDisplayID display, CGRect local, BOOL cursor, NSSet<NSNumber *> *skip, BOOL skip_own, NSError **err) {
+CGImageRef bs_capture_grab_rect_sync(CGDirectDisplayID display, CGRect local, BOOL cursor, NSSet<NSNumber *> *skip, BOOL skip_own, BOOL hide_icons, NSError **err) {
     NSError *first = nil;
-    SCContentFilter *f = bs_capture_filter_sync(display, skip, skip_own, &first);
+    SCContentFilter *f = bs_capture_filter_sync(display, skip, skip_own, hide_icons, &first);
     CGImageRef img = f ? bs_capture_grab_filter_sync(f, local, bs_capture_scale(display), cursor, &first) : NULL;
     if (img) return img;
     CGRect b = CGDisplayBounds(display);
     if (!CGPreflightScreenCaptureAccess() || CGRectIsEmpty(b)) { if (err) *err = first; return NULL; }
+    // TODO: the screencapture fallback cannot leave the desktop icons out.
     NSString *r = [NSString stringWithFormat:@"-R%g,%g,%g,%g", b.origin.x + local.origin.x, b.origin.y + local.origin.y,
                                              local.size.width, local.size.height];
     img = cli_sync(@[r], cursor, NULL);

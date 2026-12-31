@@ -17,6 +17,7 @@ pub struct NativeOptions {
     pub snap: i32
     pub adjust: i32
     pub hide_app: i32
+    pub hide_icons: i32
     pub auto_scroll: i32
     pub max_frames: i32
 }

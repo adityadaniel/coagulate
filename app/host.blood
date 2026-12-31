@@ -114,6 +114,7 @@ fn start_capture(command: str, mut s: State, mut c: Core) needs { Mac, std.sys.F
     // A window can also come from the Space pick in the area overlay, so the shadow stays off in every mode.
     let options = capture.Options {
         path, cursor: s.settings.include_cursor, shadow: s.settings.window_shadow && !s.settings.window_background
+        hide_icons: s.settings.hide_desktop_icons
         delay: if command == "capture.timed" { s.settings.timer_seconds.to_i32() } else { 0 }
     }
     match try capture.start(mode, options) {

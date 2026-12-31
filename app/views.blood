@@ -231,6 +231,7 @@ fn general_tab(s: State, mut v: ui.View<Msg>) {
     if s.settings.show_quick_panel { amount(mut v, s, "quicksecs", "Close the quick panel after", "s", .QuickSeconds, 2.0, 30.0, 1.0) }
     toggle(mut v, s, "pinfade", "Fade pinned pictures while the pointer is away", .PinFade)
     toggle(mut v, s, "cursor", "Include the pointer in screenshots", .Cursor)
+    toggle(mut v, s, "icons", "Hide desktop icons in screenshots", .HideIcons)
     toggle(mut v, s, "shadow", "Include the shadow of a window", .Shadow)
     toggle(mut v, s, "windowbg", "Put a background behind captured windows", .WindowBg)
     if s.settings.window_background {
